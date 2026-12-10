@@ -5,6 +5,8 @@ import * as THREE from 'three';
 import { team as cloud } from '../io/backend.js';
 import * as files from '../io/files.js';
 import { avatar } from './avatar.js';
+import { readProject } from '../io/project.js';
+import { textureFromBytes, pngToLayerTexture } from '../io/images.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, text) => {
@@ -38,6 +40,7 @@ export class TeamTab {
     this.pins = new Map();
     this.buildTab();
     this.buildPins();
+    this.buildRemix();
     this.start();
   }
 
@@ -67,6 +70,7 @@ export class TeamTab {
         <div class="head-btns"><button class="gal-btn" title="Every team project and concept on one page">Gallery ↗</button></div></div>
         <p class="muted small">One vote per person per concept. Everyone sees the count and who voted.</p>
         <div class="vote-list"></div></div>
+      <div class="sub team-activity"><div class="sub-head">Recent activity</div><div class="act-list muted small">Loading…</div></div>
       <div class="sub team-kit"><div class="sub-head">Team brand kit
         <div class="head-btns"><button class="kit-edit" title="Team colours, palettes, car number and style notes for everyone">Edit…</button></div></div>
         <div class="kit-body muted small">Loading…</div></div>
@@ -167,11 +171,13 @@ export class TeamTab {
     if (this.ready.presence) jobs.push(cloud.listPresence().then((p) => (this.presence = p)).catch(() => {}));
     if (this.ready.comments && pid) jobs.push(cloud.listComments(pid).then((c) => pid === this.pid && (this.comments = c)).catch(() => {}));
     if (this.ready.votes && pid) jobs.push(cloud.listVotes(pid).then((v) => pid === this.pid && (this.votes = v)).catch(() => {}));
+    if (!this.sec.hidden || !this.activity) jobs.push(cloud.recentActivity(25).then((a) => (this.activity = a)).catch(() => {}));
     await Promise.all(jobs);
     this.render();
   }
 
   render() {
+    this.renderActivity();
     this.renderWho();
     this.renderComments();
     this.renderVotes();
@@ -466,6 +472,146 @@ export class TeamTab {
         this.pins.delete(id);
       }
     }
+  }
+
+  // ------------------------------------------------------------ activity
+  renderActivity() {
+    const box = this.sec.querySelector('.act-list');
+    if (!this.activity) return;
+    box.textContent = '';
+    const name = (pid, fallback) => ((this.lib.rows || []).find((r) => r.id === pid) || {}).name || fallback || 'a project';
+    const seen = new Set();
+    let n = 0;
+    for (const a of this.activity) {
+      // one line per person, project and kind in a row (autosaves would flood it)
+      const k = `${a.kind}|${a.who}|${a.projectId}`;
+      if (a.kind === 'save' && seen.has(k)) continue;
+      seen.add(k);
+      if (++n > 12) break;
+      const row = el('div', 'act-row');
+      row.append(avatar(a.who, 'av sm'));
+      const what = a.kind === 'save' ? `saved ${name(a.projectId, a.project)}` : a.kind === 'vote' ? `voted for ${a.concept} in ${name(a.projectId)}` : `${a.kind === 'reply' ? 'replied' : 'commented'} on ${name(a.projectId)}: “${String(a.text || '').slice(0, 60)}${String(a.text || '').length > 60 ? '…' : ''}”`;
+      const t = el('span', 'act-text');
+      t.append(el('b', null, a.who === this.me ? 'You' : a.who || 'Someone'), document.createTextNode(` ${what}`));
+      row.append(t, el('span', 'act-time', ago(a.at)));
+      const r = (this.lib.rows || []).find((x) => x.id === a.projectId);
+      if (r && a.projectId !== this.pid) {
+        row.classList.add('link');
+        row.title = `Open ${r.name}`;
+        row.onclick = () => this.lib.open(r);
+      }
+      box.append(row);
+    }
+    if (!n) box.textContent = 'Nothing yet.';
+  }
+
+  // ------------------------------------------------------------ remix: a concept from another team project
+  buildRemix() {
+    const head = $('[data-tab="concepts"] .sub-head .head-btns');
+    if (!head) return;
+    const b = el('button', null, '＋ From team…');
+    b.title = "Bring a concept from any team project into this one (remix a teammate's design)";
+    b.onclick = () => this.remixDialog();
+    head.append(b);
+  }
+
+  remixDialog() {
+    if (!this.app.requireModel()) return;
+    const rows = (this.lib.rows || []).filter((r) => r.id !== this.pid);
+    const dlg = el('dialog', 'remix-dialog');
+    dlg.innerHTML = `<h2>Remix a concept from the team</h2>
+      <p class="muted small">The concept is copied into this project as a new concept; the original stays as it is. Decals, logos, stripes and patterns always come across. Hand-painted layers and wrap-sheet art come across when both projects use the same car model.</p>
+      <input type="search" class="rq" placeholder="Search" /><div class="remix-grid"></div><menu><button type="button" class="close">Close</button></menu>`;
+    document.body.append(dlg);
+    const grid = dlg.querySelector('.remix-grid');
+    const render = (q = '') => {
+      grid.textContent = '';
+      for (const r of rows) {
+        for (const c of r.conceptInfo && r.conceptInfo.length ? r.conceptInfo : (r.concepts || []).map((n) => ({ name: n }))) {
+          if (q && !`${r.name} ${c.name} ${r.ownerId}`.toLowerCase().includes(q)) continue;
+          const card = el('div', 'tcard');
+          const th = el('div', 'th');
+          const src = c.thumb || (r.conceptInfo && r.conceptInfo[0] === c ? r.thumb : null) || r.thumb;
+          if (src) {
+            const img = el('img');
+            img.src = src;
+            img.loading = 'lazy';
+            img.onerror = () => img.remove();
+            th.append(img);
+          }
+          const tb = el('div', 'tb');
+          tb.append(el('div', 'tn', c.name), el('div', 'tm', `${r.name} · ${r.ownerId || ''}`));
+          card.append(th, tb);
+          card.onclick = async () => {
+            dlg.close();
+            dlg.remove();
+            await this.importConcept(r, c.name);
+          };
+          grid.append(card);
+        }
+      }
+      if (!grid.children.length) grid.append(el('div', 'hint', rows.length ? 'No concepts match.' : 'There are no other team projects yet.'));
+    };
+    dlg.querySelector('.rq').oninput = (e) => render(e.target.value.toLowerCase());
+    dlg.querySelector('.close').onclick = () => (dlg.close(), dlg.remove());
+    render();
+    dlg.showModal();
+  }
+
+  async importConcept(row, conceptName) {
+    const app = this.app;
+    const E = app.engine;
+    await app.withBusy(`Bringing in ${conceptName}…`, async () => {
+      const bytes = await cloud.loadProjectBytes(await cloud.getProject(row.id) || row, (t) => ($('#busyText').textContent = t));
+      const { meta, parts, layerPngs, images } = await readProject(bytes);
+      const cm = meta.concepts.find((c) => c.name === conceptName) || meta.concepts[0];
+      const sameCar = meta.atlasSize === E.size && parts.length === app.parts.length &&
+        parts.every((p, i) => p.name === app.parts[i].name && p.geometry.getAttribute('position').count === app.parts[i].geometry.getAttribute('position').count);
+      let name = `${cm.name} (${row.name})`;
+      while (E.concepts.some((c) => c.name === name)) name += '+';
+      E.stashConcept();
+      const c = E.makeConcept(name.slice(0, 60));
+      c.base = { color: '#d8dce3', finish: 'gloss', ...(cm.base || {}) };
+      if (cm.scheme) c.scheme = cm.scheme;
+      if (cm.plan) c.plan = cm.plan;
+      let skipped = 0;
+      for (const m of cm.layers) {
+        const rasterOnly = !['decal', 'pattern', 'stripe'].includes(m.type);
+        const sheetDecal = m.type === 'decal' && m.decal && m.decal.sheet;
+        if ((rasterOnly || sheetDecal) && !sameCar && !(sheetDecal && app.sheets.some((s) => s.name === m.decal.sheet.name))) {
+          skipped++;
+          continue;
+        }
+        const L = E.newLayer({ name: m.name, type: m.type, kind: m.kind || undefined, visible: m.visible, opacity: m.opacity, finish: m.finish, locked: m.locked, clip: !!m.clip, text: m.text || undefined, pattern: m.pattern || undefined, stripe: m.stripe || undefined });
+        if (m.image && images.has(m.id)) {
+          const b = images.get(m.id);
+          L.image = { name: m.image.name, mime: m.image.mime, bytes: b };
+          L.imageTex = await textureFromBytes(b, m.image.mime, m.kind === 'art' ? 4096 : 2048);
+        }
+        c.layers.push(L);
+        if (m.type === 'decal' && m.decal) {
+          const d = m.decal;
+          L.decal = { ...d, center: new THREE.Vector3(...d.center), dir: new THREE.Vector3(...d.dir), up: new THREE.Vector3(...d.up) };
+          if (d.sheet) {
+            const sh = app.sheets.find((s) => s.name === d.sheet.name);
+            if (sh) L.decal.sheet = { ...d.sheet, id: sh.id };
+          }
+          E.renderDecal(L);
+        } else if (m.type === 'pattern') E.renderPattern(L);
+        else if (m.type === 'stripe') E.renderStripe(L);
+        else if (layerPngs.has(m.id)) {
+          const tex = await pngToLayerTexture(layerPngs.get(m.id));
+          E.copyInto(tex, L.rt);
+          tex.dispose();
+        }
+      }
+      for (const p of parts) p.geometry && p.geometry.dispose();
+      c.activeId = (c.layers[c.layers.length - 1] || {}).id || null;
+      E.concepts.push(c);
+      E.switchConcept(E.concepts.length - 1);
+      app.setDirty(true);
+      app.status(`Added "${c.name}" as a new concept${skipped ? `. ${skipped} hand-painted layer${skipped > 1 ? 's' : ''} stayed behind: that project uses a different car model` : ''}.`);
+    });
   }
 
   // ------------------------------------------------------------ brand kit

@@ -271,6 +271,7 @@ export class PaintEngine {
   }
 
   bakeSurface() {
+    this.layoutStamp = (this.layoutStamp || 0) + 1; // symmetry maps rebuild after this
     const cam = this.gpu.camera;
     const r = this.renderer;
     const bake = this.mats.bake;

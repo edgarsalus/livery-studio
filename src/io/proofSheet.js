@@ -21,12 +21,15 @@ export function collectPlacements(app, sponsorNames = new Set()) {
   const out = [];
   const partAt = (center, dir) => {
     const rc = app.viewport.raycaster;
-    rc.set(center.clone().addScaledVector(dir, -0.08), dir.clone().normalize());
-    rc.far = 0.2;
-    rc.firstHitOnly = true;
-    const h = rc.intersectObjects(app.viewport.paintMeshes.filter((m) => m.visible), false)[0];
+    const d = dir.clone().normalize();
+    rc.set(center.clone().addScaledVector(d, -0.06), d);
+    rc.far = 0.16;
+    rc.firstHitOnly = false;
+    const hits = rc.intersectObjects(app.viewport.allMeshes.filter((m) => m.visible), false);
     rc.far = Infinity;
-    return h ? app.parts[h.object.userData.partIndex] : null;
+    // the hit closest to the decal centre, painted parts first
+    hits.sort((a, b) => (b.object.userData.paintable ? 1 : 0) - (a.object.userData.paintable ? 1 : 0) || Math.abs(a.distance - 0.06) - Math.abs(b.distance - 0.06));
+    return hits[0] ? app.parts[hits[0].object.userData.partIndex] : null;
   };
   for (const L of E.layers) {
     if (L.type !== 'decal' || !L.visible || !L.decal || L.kind === 'text' || !L.image) continue;

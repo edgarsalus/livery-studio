@@ -47,11 +47,20 @@ export class TeamLibrary {
       // gallery links: index.html?open=<project id>
       if (rows && !this.openedFromLink) {
         this.openedFromLink = true;
-        const want = new URLSearchParams(location.search).get('open');
+        const q = new URLSearchParams(location.search);
+        const want = q.get('open');
+        const remix = q.get('remix');
         const r = want && rows.find((x) => x.id === want);
         if (r) {
           history.replaceState(null, '', location.pathname);
-          setTimeout(() => this.open(r), 0);
+          setTimeout(async () => {
+            await this.open(r, { copy: !!remix });
+            // remix: start on the chosen concept
+            const E = this.app.engine;
+            const i = remix ? E.concepts.findIndex((c) => c.name === remix) : -1;
+            if (i >= 0) E.switchConcept(i);
+            if (remix) this.copyName = `${remix} remix`;
+          }, 0);
         }
       }
       this.state = state || {};

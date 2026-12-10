@@ -21,7 +21,12 @@
       <button id="who" title="Your name, shown on your votes"></button>
     </header>
     <section id="top" hidden><h2>Leading concepts</h2><div class="row"></div></section>
-    <main id="grid"><p class="hint">Loading team projects…</p></main>
+    <div id="body">
+      <main id="grid"><p class="hint">Loading team projects…</p></main>
+      <aside id="activity"><h2>Recent activity</h2><div class="list"><p class="muted">Loading…</p></div></aside>
+    </div>
+    <div id="cmpBar" hidden><span></span><button id="cmpGo" class="on">Compare side by side</button><button id="cmpClear">Clear</button></div>
+    <div id="cmpView" hidden><div class="cmp-head"><b>Compare concepts</b><span class="spacer"></span><button id="cmpClose">Close</button></div><div class="cmp-grid"></div></div>
     <div id="lightbox" hidden><img alt="" /><div class="cap"></div></div>
     <script type="module" src="./src/gallery.js"></script>
   </body>

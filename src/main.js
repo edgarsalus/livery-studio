@@ -231,6 +231,12 @@ class App {
         { label: 'Hide layer', key: 'H', cmd: 'layerHide' },
         { label: 'Show all layers', key: 'Alt H', cmd: 'layerShowAll' },
         { sep: true },
+        { title: 'Symmetry' },
+        { label: 'Symmetrize layer: left → right', cmd: 'symLR' },
+        { label: 'Symmetrize layer: right → left', cmd: 'symRL' },
+        { label: 'Swap layer sides', cmd: 'symFlip' },
+        { label: 'Mirror copy to other side', key: 'Shift M', cmd: 'mirrorCopy' },
+        { sep: true },
         { label: 'New concept (copy)', cmd: 'conceptDup' },
         { label: 'New blank concept', cmd: 'conceptNew' },
       ],
@@ -337,6 +343,14 @@ class App {
       case 'exportTextures': return this.exportTextures();
       case 'wrapTemplates': return this.exportWrapTemplates();
       case 'proofSheet': return this.exportProofSheet();
+      case 'symLR': return this.symmetrize('left-to-right');
+      case 'symRL': return this.symmetrize('right-to-left');
+      case 'symFlip': return this.symmetrize('flip');
+      case 'mirrorCopy': return this.mirrorCopy();
+      case 'mirrorMenu': {
+        const b = $('[data-cmd="mirrorMenu"]').getBoundingClientRect();
+        return this.showPopup(this.menuItems('edit').filter((it, i, all) => { const t = all.findIndex((x) => x.title === 'Symmetry'); return i > t && i <= t + 4; }), b.left, b.bottom + 2);
+      }
       case 'printPack': return this.exportPrintPack();
       case 'openBlender': return this.blender(true);
       case 'liveLink': return this.toggleLiveLink();
@@ -2630,6 +2644,79 @@ class App {
     this.status(mode === 'stretch' ? 'Wrap stretch: green panels go on flat; yellow and red areas stretch the vinyl (keep logos and fine text off them).' : mode === 'detail' ? 'Texture detail: blue and green are sharp, orange and red are blurry up close. A 4096 texture (Car tab) doubles detail.' : '');
   }
 
+  // ------------------------------------------------------------------ symmetry
+  /** Copy a paint layer's left side onto the right (or the reverse), or swap the sides. One undo step. */
+  async symmetrize(mode) {
+    if (!this.requireModel()) return;
+    const E = this.engine;
+    const L = E.active;
+    if (!L) return this.status('Select a layer first.');
+    if (L.type !== 'paint') {
+      if (L.type === 'decal' || L.type === 'stripe') return this.status(`"${L.name}" is not paint: tick Mirror in its layer properties, or use Mirror copy (Shift+M) for an independent copy on the other side.`);
+      return this.status(`"${L.name}" is a ${L.type} layer: it already follows the car's symmetry settings. Symmetrize works on paint layers.`);
+    }
+    await this.withBusy(mode === 'flip' ? 'Swapping sides…' : 'Mirroring paint…', async () => {
+      const { symmetrizePixels } = await import('./paint/symmetry.js');
+      const snap = E.snapshot(L);
+      const { pixels, changed } = symmetrizePixels(E, E.readLayer(L), mode);
+      E.writeLayer(L, pixels, E.size);
+      E.rasterLabel = mode === 'flip' ? `Swap sides of ${L.name}` : `Symmetrize ${L.name}`;
+      E.pushRasterUndo(L, snap);
+      E.layersChanged();
+      this.status(changed ? (mode === 'flip' ? `Swapped the left and right side of ${L.name}.` : `Copied the ${mode === 'left-to-right' ? 'left' : 'right'} side of ${L.name} onto the ${mode === 'left-to-right' ? 'right' : 'left'} side.`) : 'Nothing to mirror.');
+    });
+  }
+
+  /** An independent copy of a decal, stripe or wrap-sheet logo on the other side of the car. */
+  mirrorCopy() {
+    if (!this.requireModel()) return;
+    const E = this.engine;
+    const L = E.active;
+    if (!L) return this.status('Select a layer first.');
+    const flip = (v) => new THREE.Vector3(v.x, v.y, -v.z);
+    if (L.type === 'decal' && L.decal && !L.decal.sheet) {
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      E.updateDecal(c, { center: flip(L.decal.center), dir: flip(L.decal.dir), up: flip(L.decal.up), mirror: false, rotation: -(L.decal.rotation || 0) });
+      E.endGroup();
+      if (L.decal.mirror) this.status(`${L.name} was already mirrored, so the copy now sits on top of the mirrored one: untick Mirror on ${L.name} to edit the sides separately.`);
+      else this.status(`Copied ${L.name} to the other side. Edit either side on its own.`);
+      return;
+    }
+    if (L.type === 'decal' && L.decal && L.decal.sheet) {
+      const sh = this.sheets.find((s) => s.name === L.decal.sheet.name);
+      const twin = sh && sh.mirror != null ? this.sheets[sh.mirror] : null;
+      if (!twin || twin === sh) return this.status(`${L.decal.sheet.name} has no mirror-twin panel.`);
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      const [x, y, w, h] = L.decal.sheet.vb;
+      // twin panels are unrolled seen from outside, so left and right swap
+      c.decal.sheet = { name: twin.name, id: twin.id, vb: [twin.w - x - w, y, w, h] };
+      c.decal.mirror = false;
+      c.decal.flipX = !L.decal.flipX;
+      E.renderSheetDecal(c);
+      E.layersChanged();
+      E.endGroup();
+      return this.status(`Copied ${L.name} to ${twin.name}.`);
+    }
+    if (L.type === 'stripe' && L.stripe) {
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      const st = JSON.parse(JSON.stringify(L.stripe));
+      st.pts = st.pts.map(([x, y, z]) => [x, y, -z]);
+      if (st.nrms) st.nrms = st.nrms.map(([x, y, z]) => [x, y, -z]);
+      st.mirror = false;
+      E.updateStripe(c, st);
+      E.endGroup();
+      return this.status(`Copied ${L.name} to the other side.`);
+    }
+    if (L.type === 'paint') return this.symmetrize('left-to-right');
+    this.status(`${L.name} can't be mirror-copied; patterns follow the car's symmetry already.`);
+  }
+
   // ------------------------------------------------------------------ surface stripes
   /** First hit on the paintable bodywork along a ray (world), or null. */
   rayHit(origin, dir, far) {
@@ -3544,6 +3631,7 @@ class App {
         return this.showPopup(this.menuItems('add'), m.x, m.y);
       }
       if (e.shiftKey && k === 'd') return this.command('layerDup');
+      if (e.shiftKey && k === 'm') return this.command('mirrorCopy');
       if (e.altKey && k === 'h') return e.preventDefault(), this.command('layerShowAll');
       if (e.code === 'Space' && !this.spaceDown) {
         this.spaceDown = true;

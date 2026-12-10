@@ -376,3 +376,13 @@ button.mini { padding: 0 5px; font-size: 10px; line-height: 14px; }
 .kit-row input:not([type]) { flex: 1; }
 .kit-row .chips { display: inline-flex; }
 .kit-row .chips span { width: 16px; height: 16px; display: inline-block; }
+.act-list { display: grid; gap: 3px; }
+.act-row { display: flex; gap: 6px; align-items: flex-start; line-height: 1.35; }
+.act-row .act-text { flex: 1; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
+.act-row .act-time { color: var(--muted); white-space: nowrap; font-size: 10.5px; }
+.act-row.link { cursor: pointer; }
+.act-row.link:hover .act-text { text-decoration: underline dotted; }
+.remix-dialog { width: min(900px, 94vw); max-height: 86vh; display: none; flex-direction: column; gap: 6px; }
+.remix-dialog[open] { display: flex; }
+.remix-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; overflow: auto; min-height: 120px; }
+.remix-grid > .hint { grid-column: 1 / -1; color: var(--muted); padding: 30px; text-align: center; }

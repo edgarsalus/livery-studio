@@ -379,3 +379,15 @@ export async function putBrandKit(kit) {
   await upload(`brand/kit-${stamp}.json`, new Blob([JSON.stringify(body)], { type: 'application/json' }), 'application/json');
   return body;
 }
+
+// activity feed: recent saves (always), comments and votes (when their tables exist)
+export async function recentActivity(limit = 40) {
+  const f = await features();
+  const jobs = [
+    sb().from('project_versions').select('project_id,name,saved_by,saved_at').order('saved_at', { ascending: false }).limit(limit).then(({ data }) => (data || []).map((v) => ({ kind: 'save', projectId: v.project_id, project: v.name, who: v.saved_by, at: Date.parse(v.saved_at) }))),
+  ];
+  if (f.comments) jobs.push(sb().from('comments').select('project_id,author,body,created_at,parent_id').is('deleted_at', null).order('created_at', { ascending: false }).limit(limit).then(({ data }) => (data || []).map((c) => ({ kind: c.parent_id ? 'reply' : 'comment', projectId: c.project_id, who: c.author, text: c.body, at: Date.parse(c.created_at) }))));
+  if (f.votes) jobs.push(sb().from('votes').select('*').order('created_at', { ascending: false }).limit(limit).then(({ data }) => (data || []).map((v) => ({ kind: 'vote', projectId: v.project_id, who: v.voter, concept: v.concept, at: Date.parse(v.created_at) }))));
+  const all = (await Promise.all(jobs.map((j) => j.catch(() => [])))).flat();
+  return all.sort((a, b) => b.at - a.at).slice(0, limit);
+}

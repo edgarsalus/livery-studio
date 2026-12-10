@@ -18,7 +18,8 @@ function ago(t) {
   return new Date(t).toLocaleDateString();
 }
 
-const state = { rows: null, votes: [], presence: [], feat: { votes: false, presence: false }, me: null, q: '', sort: 'recent', error: null };
+const picked = []; // [{r, c}] for side-by-side compare
+const state = { activity: null, rows: null, votes: [], presence: [], feat: { votes: false, presence: false }, me: null, q: '', sort: 'recent', error: null };
 
 async function whoAmI() {
   state.me = await cloud.me();
@@ -76,6 +77,24 @@ function conceptCard(r, c, leader) {
     };
   }
   card.append(im);
+  const isPicked = picked.some((p) => p.r.id === r.id && p.c.name === c.name);
+  if (isPicked) card.classList.add('picked');
+  const tools = el('div', 'row');
+  const ck = el('label', 'ck');
+  const box = el('input');
+  box.type = 'checkbox';
+  box.checked = isPicked;
+  box.onchange = () => {
+    const i = picked.findIndex((p) => p.r.id === r.id && p.c.name === c.name);
+    if (i >= 0) picked.splice(i, 1);
+    else if (picked.length < 6) picked.push({ r, c });
+    render();
+  };
+  ck.append(box, document.createTextNode('Compare'));
+  const rx = el('a', 'remix', 'Remix ↗');
+  rx.href = `./index.html?open=${encodeURIComponent(r.id)}&remix=${encodeURIComponent(c.name)}`;
+  rx.title = 'Open your own copy of this concept in the editor';
+  tools.append(ck, el('span', 'spacer'), rx);
   const row = el('div', 'row');
   row.append(el('b', null, c.name));
   if (leader) row.append(el('span', 'tag', '★ leading'));
@@ -91,10 +110,65 @@ function conceptCard(r, c, leader) {
     for (const v of vs) voters.append(avatar(v.voter));
     card.append(voters);
   } else card.append(row);
+  card.append(tools);
   return card;
 }
 
+function renderCompareBar() {
+  const bar = $('#cmpBar');
+  bar.hidden = picked.length < 1;
+  bar.querySelector('span').textContent = `${picked.length} picked${picked.length < 2 ? ' (pick 2 to 6)' : ''}`;
+  $('#cmpGo').disabled = picked.length < 2;
+}
+$('#cmpClear').onclick = () => ((picked.length = 0), render());
+$('#cmpClose').onclick = () => ($('#cmpView').hidden = true);
+$('#cmpGo').onclick = () => {
+  const g = $('#cmpView .cmp-grid');
+  g.textContent = '';
+  const n = picked.length;
+  const wide = innerWidth > innerHeight;
+  const cols = n <= 2 ? (wide ? n : 1) : n <= 4 ? 2 : 3;
+  g.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  for (const { r, c } of picked) {
+    const cell = el('div', 'cmp-cell');
+    const img = el('img');
+    img.alt = c.name;
+    if (c.thumb) img.src = c.thumb;
+    const cap = el('div', 'cap');
+    cap.append(el('b', null, c.name), el('span', null, `${r.name} · ${r.ownerId || ''}`));
+    if (state.feat.votes) cap.append(el('span', 'n', `★ ${votesFor(r.id, c.name).length}`));
+    cell.append(img, cap);
+    g.append(cell);
+  }
+  $('#cmpView').hidden = false;
+};
+
+function renderActivity() {
+  const box = $('#activity .list');
+  if (!state.activity) return;
+  box.textContent = '';
+  const name = (pid, f) => ((state.rows || []).find((r) => r.id === pid) || {}).name || f || 'a project';
+  const seen = new Set();
+  let n = 0;
+  for (const a of state.activity) {
+    const k = `${a.kind}|${a.who}|${a.projectId}`;
+    if (a.kind === 'save' && seen.has(k)) continue;
+    seen.add(k);
+    if (++n > 30) break;
+    const row = el('div', 'act');
+    row.append(avatar(a.who));
+    const t = el('div', 't');
+    const what = a.kind === 'save' ? `saved ${name(a.projectId, a.project)}` : a.kind === 'vote' ? `voted for ${a.concept} in ${name(a.projectId)}` : `${a.kind === 'reply' ? 'replied' : 'commented'} on ${name(a.projectId)}: “${String(a.text || '').slice(0, 80)}”`;
+    t.append(el('b', null, a.who || 'Someone'), document.createTextNode(` ${what} `), el('span', 'w', ago(a.at)));
+    row.append(t);
+    box.append(row);
+  }
+  if (!n) box.append(el('p', 'muted', 'Nothing yet.'));
+}
+
 function render() {
+  renderCompareBar();
+  renderActivity();
   const grid = $('#grid');
   grid.textContent = '';
   if (!state.rows) {
@@ -153,7 +227,7 @@ function render() {
 }
 
 async function refresh() {
-  const jobs = [];
+  const jobs = [cloud.recentActivity(60).then((a) => (state.activity = a)).catch(() => {})];
   if (state.feat.votes) jobs.push(cloud.listVotes().then((v) => (state.votes = v)).catch(() => {}));
   if (state.feat.presence) jobs.push(cloud.listPresence().then((p) => (state.presence = p)).catch(() => {}));
   await Promise.all(jobs);
