@@ -44,6 +44,16 @@ export class TeamLibrary {
     this.writable = !!who && (await cloud.canWrite());
     this.unsub = await cloud.watchProjects((rows, state) => {
       if (rows) this.rows = rows;
+      // gallery links: index.html?open=<project id>
+      if (rows && !this.openedFromLink) {
+        this.openedFromLink = true;
+        const want = new URLSearchParams(location.search).get('open');
+        const r = want && rows.find((x) => x.id === want);
+        if (r) {
+          history.replaceState(null, '', location.pathname);
+          setTimeout(() => this.open(r), 0);
+        }
+      }
       this.state = state || {};
       if (this.state.trash) this.trash = this.state.trash;
       this.resolveNames();
@@ -368,15 +378,30 @@ export class TeamLibrary {
       try {
         thumbBlob = await app.viewport.renderPreview('front34', 480, 300);
       } catch {}
-      const row = await cloud.saveProject({
+      // keep the gallery's concept pictures from the last full save
+      const prevRow = overwrite && this.rows ? this.rows.find((r) => r.id === cur.id) : null;
+      const prevInfo = (prevRow && prevRow.conceptInfo) || [];
+      const concepts = app.engine.concepts.map((c) => {
+        const ci = prevInfo.find((x) => x.name === c.name && x.thumbPath);
+        return ci ? { name: c.name, thumb: ci.thumbPath, layers: ci.layers } : c.name;
+      });
+      let row = await cloud.saveProject({
         pid: overwrite ? cur.id : null,
         name,
         bytes: data,
         thumbBlob,
         car: app.sourceName || '',
-        concepts: app.engine.concepts.map((c) => c.name),
+        concepts,
         onProgress: (t) => !quiet && ($('#busyText').textContent = t),
       });
+      if (!quiet && cloud.uploadImage) {
+        try {
+          $('#busyText').textContent = 'Updating the gallery…';
+          row = (await this.conceptPictures(row)) || row;
+        } catch (err) {
+          console.warn('Concept pictures failed', err);
+        }
+      }
       this.current = { id: row.id, name: row.name, ownerId: row.ownerId, teamEdit: row.teamEdit, readOnly: false };
       this.copyName = null;
       cloud.holdLock(row.id);
@@ -395,6 +420,34 @@ export class TeamLibrary {
       }
     }
     return app.withBusy('Saving to the team library…', run);
+  }
+
+  /** One picture per concept for the team gallery (stored with the project row). */
+  async conceptPictures(row) {
+    const app = this.app;
+    const E = app.engine;
+    const stamp = Date.now().toString(36);
+    const out = [];
+    const toJpeg = async (blob) => {
+      const bmp = await createImageBitmap(blob);
+      const c = document.createElement('canvas');
+      c.width = bmp.width;
+      c.height = bmp.height;
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      return new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+    };
+    const blobs = await app.renderConceptImages('front34', 640, 400);
+    for (let i = 0; i < E.concepts.length; i++) {
+      const c = E.concepts[i];
+      const layers = (i === E.conceptIndex ? E.layers : c.layers || []).length;
+      let thumb = null;
+      try {
+        thumb = await cloud.uploadImage(`${row.id}/concept-${stamp}-${i}.jpg`, await toJpeg(blobs[i]));
+      } catch {}
+      out.push(thumb ? { name: c.name, thumb, layers } : { name: c.name, layers });
+    }
+    await cloud.updateProject(row.id, { concepts: out });
+    return cloud.getProject(row.id);
   }
 
   async openVersion(c, v) {

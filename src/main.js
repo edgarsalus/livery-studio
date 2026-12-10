@@ -127,7 +127,11 @@ class App {
     this.renderSponsors();
     this.bindPhoto();
     this.initAutosave();
-    if (files.isTeam) this.team = new TeamLibrary(this);
+    if (files.isTeam) {
+      this.team = new TeamLibrary(this);
+      // Team tab (comments, who's here, votes, brand kit): loaded on its own, only in the web version.
+      if (cloud.features) import('./ui/teamTab.js').then(({ TeamTab }) => (this.teamTab = new TeamTab(this))).catch((err) => console.warn('Team tab failed to load', err));
+    }
     this.renderLiveLink();
     if (this.liveLink.available && localStorage.getItem('liveLink') === '1') this.liveLink.start();
     this.updateModeUi();
@@ -194,6 +198,8 @@ class App {
         { label: 'Export GLB…', cmd: 'exportGlb' },
         { label: 'Export texture maps…', cmd: 'exportTextures' },
         { label: 'Export wrap templates (print)…', cmd: 'wrapTemplates' },
+        { label: 'Sponsor proof sheet (PDF)…', cmd: 'proofSheet' },
+        { label: 'Print-shop pack (zip)…', cmd: 'printPack' },
       ] : [
         { label: 'New project', key: `${mod} N`, cmd: 'new' },
         { label: 'Open project…', key: `${mod} O`, cmd: 'open' },
@@ -208,6 +214,8 @@ class App {
         { label: 'Export GLB…', cmd: 'exportGlb' },
         { label: 'Export texture maps…', cmd: 'exportTextures' },
         { label: 'Export wrap templates (print)…', cmd: 'wrapTemplates' },
+        { label: 'Sponsor proof sheet (PDF)…', cmd: 'proofSheet' },
+        { label: 'Print-shop pack (zip)…', cmd: 'printPack' },
         { sep: true },
         { label: 'Live link to Blender (on/off)', cmd: 'liveLink' },
         { label: 'Open Blender with live link', cmd: 'liveLinkBlender' },
@@ -328,6 +336,8 @@ class App {
       case 'exportGlb': return this.exportGlb();
       case 'exportTextures': return this.exportTextures();
       case 'wrapTemplates': return this.exportWrapTemplates();
+      case 'proofSheet': return this.exportProofSheet();
+      case 'printPack': return this.exportPrintPack();
       case 'openBlender': return this.blender(true);
       case 'liveLink': return this.toggleLiveLink();
       case 'liveLinkBlender': return this.openLiveBlender();
@@ -925,6 +935,103 @@ class App {
     });
   }
 
+  /** Sponsor proof sheet PDF bytes, or null (with a status message) when there are no logos. */
+  async proofSheetBytes(onProgress) {
+    let names = new Set();
+    try {
+      names = new Set((await this.sponsorList()).map((s) => s.name));
+    } catch {}
+    const { proofSheet } = await import('./io/proofSheet.js');
+    const res = await proofSheet(this, { project: `${this.team && this.team.current ? this.team.current.name : this.baseName()} - ${this.engine.concept.name}`, sponsorNames: names, onProgress });
+    if (!res.count) {
+      this.status('No logos on this concept yet: place sponsor logos (Sponsors tab) or image decals first.');
+      return null;
+    }
+    return res;
+  }
+
+  async exportProofSheet() {
+    if (!this.requireModel()) return;
+    await this.withBusy('Rendering the sponsor proof sheet…', async () => {
+      const res = await this.proofSheetBytes((f, name) => this.busy(`Rendering ${name}…`, f));
+      if (!res) return;
+      const p = await files.saveFile({ kind: 'pdf', defaultName: `${this.baseName()}_sponsor_proof.pdf`, data: res.pdf });
+      if (p) this.status(`Saved the proof sheet: ${res.count} placements of ${res.logos} logos.`);
+    });
+  }
+
+  /** Everything a vinyl shop needs in one zip: wrap templates, sponsor proof, colour list and panel list. */
+  async exportPrintPack() {
+    if (!this.requireModel()) return;
+    await this.withBusy('Building the print-shop pack…', async () => {
+      const JSZip = (await import('jszip')).default;
+      let list = this.sheetsWithArt();
+      if (!list.length) list = listSheets(this.sheets);
+      list = list.slice().sort((a, b) => a.partIndex - b.partIndex || b.area - a.area);
+      const ppm = Number($('#wtPpm').value) || 4;
+      const bleed = Number($('#wtBleed').value) || 5;
+      const project = `${this.baseName()} · ${this.engine.concept.name}`;
+      const vectorFor = (sh) => this.engine.layers
+        .filter((L) => L.visible && L.decal && L.decal.sheet && L.decal.sheet.name === sh.name && L.image && L.image.mime === 'image/svg+xml')
+        .map((L) => {
+          const [x, y, w, h] = L.decal.sheet.vb;
+          return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
+        });
+      const tpl = await wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
+      const zip = await JSZip.loadAsync(tpl);
+      const proof = await this.proofSheetBytes((f, name) => this.busy(`Proof sheet: ${name}…`, 0.6 + f * 0.35));
+      if (proof) zip.file('sponsor-proof.pdf', proof.pdf);
+      // colours: the scheme, base paint, team brand kit and every colour used by paint layers
+      const E = this.engine;
+      const lines = ['Colour list for ' + project, ''];
+      lines.push(`Base paint: ${E.base.color} (${E.base.finish || 'gloss'})`);
+      (E.concept.scheme || []).forEach((c, i) => lines.push(`${SLOTS[i] || 'Slot ' + (i + 1)}: ${c}`));
+      const used = new Map();
+      for (const L of E.layers) {
+        if (!L.visible) continue;
+        const cols = [L.color, L.pattern && L.pattern.colorA, L.pattern && L.pattern.colorB, L.stripe && L.stripe.color, L.stripe && L.stripe.outline].filter((c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c));
+        for (const c of cols) used.set(c.toLowerCase(), [...(used.get(c.toLowerCase()) || []), L.name]);
+      }
+      if (used.size) {
+        lines.push('', 'Colours used by layers:');
+        for (const [c, ls] of used) lines.push(`${c}  (${[...new Set(ls)].slice(0, 6).join(', ')})`);
+      }
+      const kit = this.brandKit;
+      if (kit && kit.colours && kit.colours.length) lines.push('', 'Team colours:', ...kit.colours.map((c) => `${c.hex}  ${c.name || ''}`));
+      lines.push('', 'Match printed colours to these hex values; ask for a printed proof strip before the full run.');
+      zip.file('colours.txt', lines.join('\r\n'));
+      // panel list
+      const rows = [['panel', 'part', 'cut width mm', 'cut height mm', 'surface area m2', 'mirror twin']];
+      for (const sh of list) {
+        const twin = sh.mirror != null && this.sheets[sh.mirror] && this.sheets[sh.mirror] !== sh ? this.sheets[sh.mirror].name : '';
+        rows.push([sh.name, sh.part, Math.round(sh.w + 2 * bleed), Math.round(sh.h + 2 * bleed), (sh.area / 1e6).toFixed(3), twin]);
+      }
+      zip.file('panels.csv', rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n'));
+      const totalArea = list.reduce((s, sh) => s + sh.area, 0) / 1e6;
+      zip.file('ORDER-SHEET.txt', [
+        `Print order - ${project}`,
+        `Date: ${new Date().toLocaleDateString()}`,
+        '',
+        `Panels: ${list.length} (cut sizes include ${bleed} mm bleed on every side), total surface ${totalArea.toFixed(2)} m2.`,
+        `Print resolution: ${ppm} px/mm (${Math.round(ppm * 25.4)} dpi) at 1:1 scale.`,
+        proof ? `Logos: ${proof.count} placements of ${proof.logos} logos, see sponsor-proof.pdf.` : 'Logos: none placed.',
+        '',
+        'Files:',
+        '  wrap-templates.pdf  every panel at 1:1, magenta cut line on its own "CutContour" path, seam labels, 100 mm scale bar',
+        '  svg/                one vector file per panel (CutContour layer for the plotter)',
+        '  png/                raw artwork per panel',
+        '  sponsor-proof.pdf   where each logo goes and its size, for sponsor sign-off',
+        '  colours.txt         every colour used, as hex',
+        '  panels.csv          panel list with cut sizes and areas',
+        '',
+        'Recommended: cast wrap vinyl with air-release adhesive and gloss or matte laminate to match the finish.',
+      ].join('\r\n'));
+      const data = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+      const p = await files.saveFile({ kind: 'zip', defaultName: `${this.baseName()}_print_pack.zip`, data });
+      if (p) this.status(`Saved the print-shop pack: ${list.length} panels${proof ? `, ${proof.count} logo placements` : ''}.`);
+    });
+  }
+
   async exportTextures() {
     if (!this.requireModel()) return;
     await this.withBusy('Exporting texture maps…', async () => {
@@ -1241,6 +1348,14 @@ class App {
   renderPalettes() {
     const box = $('#paletteList');
     box.innerHTML = '';
+    for (const p of (this.brandKit && this.brandKit.palettes) || []) {
+      const d = document.createElement('div');
+      d.className = 'pal team';
+      d.title = 'Team brand kit palette: swap the livery to it';
+      d.innerHTML = `<span class="chips">${p.colors.map((c) => `<span style="background:${c}"></span>`).join('')}</span><span class="pname">${escapeHtml(p.name)}</span><span class="muted">team</span>`;
+      d.onclick = () => this.applyScheme(p.colors);
+      box.appendChild(d);
+    }
     this.palettes.forEach((p, i) => {
       const d = document.createElement('div');
       d.className = 'pal';
@@ -1760,7 +1875,7 @@ class App {
     }
     const box = this.hasModel ? this.viewport.carBox : new THREE.Box3(new THREE.Vector3(-1.4, 0, -0.7), new THREE.Vector3(1.4, 1.1, 0.7));
     const zone = this.hasModel ? stickerZone(this.viewport, this.parts) : null;
-    return planInstructions({ parts: this.parts, box, panels: this.hasModel ? this.getPanels() : [], sheets: this.hasModel ? listSheets(this.sheets) : [], allSheets: this.sheets, sponsors, palettes: this.palettes, fsae: rulesText(this.rules, zone), cockpit: this.hasModel ? cockpitText(this.cockpit, box) : '' });
+    return planInstructions({ parts: this.parts, box, panels: this.hasModel ? this.getPanels() : [], sheets: this.hasModel ? listSheets(this.sheets) : [], allSheets: this.sheets, sponsors, palettes: [...((this.brandKit && this.brandKit.palettes) || []), ...this.palettes], fsae: rulesText(this.rules, zone), cockpit: this.hasModel ? cockpitText(this.cockpit, box) : '' }) + brandText(this.brandKit);
   }
 
   async copyPlanPrompt() {
@@ -3502,6 +3617,17 @@ function estimateTexelDensity(parts, size) {
 
 function wrapDeg(d) {
   return ((((d + 180) % 360) + 360) % 360) - 180;
+}
+
+/** The team brand kit, as a section of the AI instructions. */
+function brandText(kit) {
+  if (!kit) return '';
+  const lines = [];
+  if (kit.colours && kit.colours.length) lines.push(`Team colours: ${kit.colours.map((c) => `${c.name ? c.name + ' ' : ''}${c.hex}`).join(', ')}.`);
+  if (kit.palettes && kit.palettes.length) lines.push(`Team palettes (Primary, Secondary, Accent, Dark): ${kit.palettes.map((p) => `${p.name} [${p.colors.join(', ')}]`).join('; ')}.`);
+  if (kit.fonts) lines.push(`Lettering style: ${kit.fonts}.`);
+  if (kit.notes) lines.push(kit.notes);
+  return lines.length ? `\n\nTEAM BRAND KIT (the team's own identity: use it unless the brief says otherwise)\n${lines.join('\n')}\n` : '';
 }
 
 function escapeHtml(s) {

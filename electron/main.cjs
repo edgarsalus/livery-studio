@@ -111,6 +111,7 @@ const FILTERS = {
   txt: [{ name: 'Text', extensions: ['txt'] }],
   png: [{ name: 'PNG image', extensions: ['png'] }],
   zip: [{ name: 'Zip archive', extensions: ['zip'] }],
+  pdf: [{ name: 'PDF document', extensions: ['pdf'] }],
   py: [{ name: 'Blender add-on', extensions: ['py'] }],
 };
 

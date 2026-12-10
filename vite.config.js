@@ -19,6 +19,11 @@ function supabaseCsp() {
 export default defineConfig({
   base: './',
   plugins: [supabaseCsp()],
-  build: { outDir: 'dist', target: 'es2022', chunkSizeWarningLimit: 4000 },
+  build: {
+    outDir: 'dist',
+    target: 'es2022',
+    chunkSizeWarningLimit: 4000,
+    rollupOptions: { input: { main: 'index.html', gallery: 'gallery.html' } },
+  },
   server: { port: 5173 },
 });

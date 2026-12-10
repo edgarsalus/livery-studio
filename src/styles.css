@@ -321,3 +321,58 @@ dialog menu:not(:has(.spacer)) { justify-content: flex-end; }
 .team-settings .vrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px; }
 .tcard.trashed { cursor: default; opacity: 0.85; }
 .tcard .ta .tm { align-self: center; }
+
+/* Team tab (web version): who's here, pinned comments, votes, brand kit */
+.av { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 9px; font-weight: 700; color: #fff; flex: none; letter-spacing: 0; }
+.av.sm { width: 16px; height: 16px; font-size: 7.5px; }
+#propTabs button[data-count]:not([data-count='']) { position: relative; }
+#propTabs button[data-count]:not([data-count=''])::after { content: attr(data-count); position: absolute; right: -3px; top: -3px; background: var(--active); color: #000; border-radius: 7px; font-size: 9px; line-height: 13px; min-width: 13px; padding: 0 3px; font-weight: 700; }
+.team-here { display: flex; gap: 2px; align-items: center; }
+.team-here:empty { display: none; }
+.who { display: grid; gap: 3px; }
+.who-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.who-row b { font-weight: 600; white-space: nowrap; }
+.who-row .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who-row.same b::after { content: ' ●'; color: #7fd08a; }
+.who-row .link { cursor: pointer; text-decoration: underline dotted; }
+.cm-bar { display: flex; gap: 12px; margin: 2px 0 6px; }
+.cm-list { display: grid; gap: 6px; }
+.cm-thread { background: var(--field); border: 1px solid #2a2a2a; border-radius: 6px; padding: 6px 7px; display: grid; gap: 4px; cursor: pointer; }
+.cm-thread.sel { border-color: var(--active); }
+.cm-thread.resolved { opacity: 0.6; }
+.cm-head { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.cm-head .muted { font-size: 11px; }
+.cm-num { background: var(--active); color: #000; border-radius: 50%; width: 16px; height: 16px; display: inline-grid; place-items: center; font-size: 9.5px; font-weight: 700; flex: none; }
+.cm-tag { margin-left: auto; font-size: 10px; color: var(--muted); border: 1px solid #444; border-radius: 3px; padding: 0 4px; }
+.cm-part { margin: 0; }
+.cm-body { white-space: pre-wrap; user-select: text; line-height: 1.35; word-break: break-word; }
+.cm-tools { display: none; margin-left: 6px; }
+.cm-body:hover .cm-tools { display: inline-flex; gap: 3px; }
+button.mini { padding: 0 5px; font-size: 10px; line-height: 14px; }
+.cm-reply { border-left: 2px solid #444; padding-left: 7px; display: grid; gap: 2px; }
+.cm-acts { display: flex; gap: 4px; }
+.cm-acts input { flex: 1; min-width: 0; }
+.pin-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: hidden; }
+.pin-layer[hidden] { display: none; }
+.cm-pin { position: absolute; left: -12px; top: -28px; width: 24px; height: 24px; border-radius: 12px 12px 12px 2px; background: var(--active); border: 2px solid #fff; box-shadow: 0 2px 6px #0009; pointer-events: auto; cursor: pointer; display: grid; place-items: center; color: #000; font-weight: 700; font-size: 11px; }
+.cm-pin.sel { background: #fff; border-color: var(--active); z-index: 2; }
+.cm-pin.resolved { background: #8a8a8a; }
+.cm-pin.behind { opacity: 0.35; }
+#viewportWrap.pin-mode #viewport canvas { cursor: crosshair !important; }
+.vote-list { display: grid; gap: 3px; }
+.vote-row { display: flex; gap: 6px; align-items: center; padding: 2px 4px; border-radius: 4px; }
+.vote-row.leader { background: #ff9d2b22; }
+.vote-row .vn { flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vote-row .vwho { display: flex; gap: 1px; }
+.kit-body { display: grid; gap: 5px; }
+.kit-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.kit-chip { width: 22px; height: 22px; padding: 0; border-radius: 4px; border: 1px solid #000; }
+.kit-notes { white-space: pre-wrap; color: var(--text); user-select: text; }
+.pal.team { border-left: 3px solid var(--active); }
+.kit-dialog { width: min(560px, 94vw); display: none; flex-direction: column; gap: 6px; }
+.kit-dialog[open] { display: flex; }
+.kit-dialog textarea { width: 100%; background: var(--field); color: var(--text); border: 1px solid #191919; border-radius: 4px; padding: 5px; font: inherit; }
+.kit-row { display: flex; gap: 6px; align-items: center; margin: 2px 0; }
+.kit-row input:not([type]) { flex: 1; }
+.kit-row .chips { display: inline-flex; }
+.kit-row .chips span { width: 16px; height: 16px; display: inline-block; }
