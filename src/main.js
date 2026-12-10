@@ -277,7 +277,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.2.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.3.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];

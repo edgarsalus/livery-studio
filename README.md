@@ -3,6 +3,31 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.3
+
+- **Team tab (web version, 👥)**: *Who's here* (everyone online and which project they have open; faces
+  of teammates in the same project show beside the project name), **comments pinned to spots on the car**
+  (Add comment or C, click the car; threads with replies, resolve/reopen, edit and delete your own; pins
+  follow the car and fade when behind it), **team votes** (one vote per person per concept, with who
+  voted), **recent activity**, and the **team brand kit** (team colours, palettes, car number, school
+  name, lettering and style notes; shared by everyone, shown in the Colours tab and added to the AI
+  instructions). Needs `supabase/team-features.sql` (run once); until then the tab says so and the rest
+  of the app works as before. The brand kit needs no SQL.
+- **Team gallery** (`gallery.html`, Gallery button in the Team tab): every team project with a picture of
+  each concept, votes, leading concepts, recent activity, side-by-side **compare** of up to six concepts
+  from any projects, **Remix** (opens your own copy of that concept in the editor) and *Open in editor*.
+- **Remix in the editor**: Concepts tab > *＋ From team…* copies a concept from any team project into the
+  open one. Decals, logos, stripes and patterns always come across; hand-painted layers and wrap-sheet art
+  when both projects use the same car.
+- **Sponsor proof sheet** (Render tab or File menu): a PDF with the car from four sides with every logo
+  outlined and numbered, a table of placements (part, facing, size in mm, area), and one section per logo
+  with close-ups, for sponsors to sign off.
+- **Print-shop pack**: one zip with the wrap templates, the proof sheet, a colour list, a panel list
+  (cut sizes with bleed, areas, mirror twins) and an order sheet.
+- **Symmetry tools** (Edit menu or *Mirror ▾* under the layer list): *Symmetrize layer* copies the left
+  side of a paint layer onto the right (or the reverse), *Swap layer sides* flips it, and *Mirror copy*
+  (Shift+M) makes an independent copy of a decal, stripe or wrap-sheet logo on the other side.
+
 ## Features
 
 - **Wrap sheets (1.0)**: every body part is unrolled flat into real-size sheets, like the vinyl a sign
