@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'" />
+    <title>Livery Studio · Team gallery</title>
+    <link rel="stylesheet" href="./src/gallery.css" />
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="./index.html"><span class="logo">◢</span> Livery Studio</a>
+      <h1>Team gallery</h1>
+      <span class="spacer"></span>
+      <input type="search" id="q" placeholder="Search projects, concepts, people" />
+      <select id="sort">
+        <option value="recent">Recently saved</option>
+        <option value="votes">Most votes</option>
+        <option value="name">Name</option>
+      </select>
+      <button id="who" title="Your name, shown on your votes"></button>
+    </header>
+    <section id="top" hidden><h2>Leading concepts</h2><div class="row"></div></section>
+    <div id="body">
+      <main id="grid"><p class="hint">Loading team projects…</p></main>
+      <aside id="activity"><h2>Recent activity</h2><div class="list"><p class="muted">Loading…</p></div></aside>
+    </div>
+    <div id="cmpBar" hidden><span></span><button id="cmpGo" class="on">Compare side by side</button><button id="cmpClear">Clear</button></div>
+    <div id="cmpView" hidden><div class="cmp-head"><b>Compare concepts</b><span class="spacer"></span><button id="cmpClose">Close</button></div><div class="cmp-grid"></div></div>
+    <div id="lightbox" hidden><img alt="" /><div class="cap"></div></div>
+    <script type="module" src="./src/gallery.js"></script>
+  </body>
+</html>

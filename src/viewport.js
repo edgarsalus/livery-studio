@@ -813,7 +813,8 @@ export class Viewport {
   }
 
   /** Offscreen-quality preview render of a 3D preset. Returns a PNG Blob. */
-  async renderPreview(preset, width, height, { transparent = false } = {}) {
+  /** view: {target: Vector3, dir: Vector3 (from target to camera), dist} overrides the preset; onCamera(cam) gets the camera used. */
+  async renderPreview(preset, width, height, { transparent = false, view = null, onCamera = null } = {}) {
     this.previewZoom = 0.72;
     const r = this.renderer;
     const prevMode = this.mode;
@@ -824,6 +825,11 @@ export class Viewport {
     const gridVis = this.hideGrid;
     const gizVis = this.gizmos.visible;
     this.viewPreset(preset);
+    if (view) {
+      this.camera3d.position.copy(view.target).addScaledVector(view.dir.clone().normalize(), view.dist);
+      this.controls3d.target.copy(view.target);
+      this.controls3d.update();
+    }
     this.hideGrid = true;
     this.applyBackground();
     if (transparent) this.scene.background = null;
@@ -837,6 +843,10 @@ export class Viewport {
     if (this.engine) this.engine.update();
     this.draw(this.camera3d, width, height, { transparent });
     const blob = await new Promise((res) => r.domElement.toBlob(res, 'image/png'));
+    if (onCamera) {
+      this.camera3d.updateMatrixWorld();
+      onCamera(this.camera3d.clone());
+    }
     this.previewZoom = null;
     // Restore.
     this.scene.background = prevBg;

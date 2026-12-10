@@ -127,7 +127,11 @@ class App {
     this.renderSponsors();
     this.bindPhoto();
     this.initAutosave();
-    if (files.isTeam) this.team = new TeamLibrary(this);
+    if (files.isTeam) {
+      this.team = new TeamLibrary(this);
+      // Team tab (comments, who's here, votes, brand kit): loaded on its own, only in the web version.
+      if (cloud.features) import('./ui/teamTab.js').then(({ TeamTab }) => (this.teamTab = new TeamTab(this))).catch((err) => console.warn('Team tab failed to load', err));
+    }
     this.renderLiveLink();
     if (this.liveLink.available && localStorage.getItem('liveLink') === '1') this.liveLink.start();
     this.updateModeUi();
@@ -194,6 +198,8 @@ class App {
         { label: 'Export GLB…', cmd: 'exportGlb' },
         { label: 'Export texture maps…', cmd: 'exportTextures' },
         { label: 'Export wrap templates (print)…', cmd: 'wrapTemplates' },
+        { label: 'Sponsor proof sheet (PDF)…', cmd: 'proofSheet' },
+        { label: 'Print-shop pack (zip)…', cmd: 'printPack' },
       ] : [
         { label: 'New project', key: `${mod} N`, cmd: 'new' },
         { label: 'Open project…', key: `${mod} O`, cmd: 'open' },
@@ -208,6 +214,8 @@ class App {
         { label: 'Export GLB…', cmd: 'exportGlb' },
         { label: 'Export texture maps…', cmd: 'exportTextures' },
         { label: 'Export wrap templates (print)…', cmd: 'wrapTemplates' },
+        { label: 'Sponsor proof sheet (PDF)…', cmd: 'proofSheet' },
+        { label: 'Print-shop pack (zip)…', cmd: 'printPack' },
         { sep: true },
         { label: 'Live link to Blender (on/off)', cmd: 'liveLink' },
         { label: 'Open Blender with live link', cmd: 'liveLinkBlender' },
@@ -222,6 +230,12 @@ class App {
         { label: 'Delete layer', key: 'X', cmd: 'layerDelete' },
         { label: 'Hide layer', key: 'H', cmd: 'layerHide' },
         { label: 'Show all layers', key: 'Alt H', cmd: 'layerShowAll' },
+        { sep: true },
+        { title: 'Symmetry' },
+        { label: 'Symmetrize layer: left → right', cmd: 'symLR' },
+        { label: 'Symmetrize layer: right → left', cmd: 'symRL' },
+        { label: 'Swap layer sides', cmd: 'symFlip' },
+        { label: 'Mirror copy to other side', key: 'Shift M', cmd: 'mirrorCopy' },
         { sep: true },
         { label: 'New concept (copy)', cmd: 'conceptDup' },
         { label: 'New blank concept', cmd: 'conceptNew' },
@@ -263,7 +277,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.2.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.3.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -328,6 +342,16 @@ class App {
       case 'exportGlb': return this.exportGlb();
       case 'exportTextures': return this.exportTextures();
       case 'wrapTemplates': return this.exportWrapTemplates();
+      case 'proofSheet': return this.exportProofSheet();
+      case 'symLR': return this.symmetrize('left-to-right');
+      case 'symRL': return this.symmetrize('right-to-left');
+      case 'symFlip': return this.symmetrize('flip');
+      case 'mirrorCopy': return this.mirrorCopy();
+      case 'mirrorMenu': {
+        const b = $('[data-cmd="mirrorMenu"]').getBoundingClientRect();
+        return this.showPopup(this.menuItems('edit').filter((it, i, all) => { const t = all.findIndex((x) => x.title === 'Symmetry'); return i > t && i <= t + 4; }), b.left, b.bottom + 2);
+      }
+      case 'printPack': return this.exportPrintPack();
       case 'openBlender': return this.blender(true);
       case 'liveLink': return this.toggleLiveLink();
       case 'liveLinkBlender': return this.openLiveBlender();
@@ -925,6 +949,103 @@ class App {
     });
   }
 
+  /** Sponsor proof sheet PDF bytes, or null (with a status message) when there are no logos. */
+  async proofSheetBytes(onProgress) {
+    let names = new Set();
+    try {
+      names = new Set((await this.sponsorList()).map((s) => s.name));
+    } catch {}
+    const { proofSheet } = await import('./io/proofSheet.js');
+    const res = await proofSheet(this, { project: `${this.team && this.team.current ? this.team.current.name : this.baseName()} - ${this.engine.concept.name}`, sponsorNames: names, onProgress });
+    if (!res.count) {
+      this.status('No logos on this concept yet: place sponsor logos (Sponsors tab) or image decals first.');
+      return null;
+    }
+    return res;
+  }
+
+  async exportProofSheet() {
+    if (!this.requireModel()) return;
+    await this.withBusy('Rendering the sponsor proof sheet…', async () => {
+      const res = await this.proofSheetBytes((f, name) => this.busy(`Rendering ${name}…`, f));
+      if (!res) return;
+      const p = await files.saveFile({ kind: 'pdf', defaultName: `${this.baseName()}_sponsor_proof.pdf`, data: res.pdf });
+      if (p) this.status(`Saved the proof sheet: ${res.count} placements of ${res.logos} logos.`);
+    });
+  }
+
+  /** Everything a vinyl shop needs in one zip: wrap templates, sponsor proof, colour list and panel list. */
+  async exportPrintPack() {
+    if (!this.requireModel()) return;
+    await this.withBusy('Building the print-shop pack…', async () => {
+      const JSZip = (await import('jszip')).default;
+      let list = this.sheetsWithArt();
+      if (!list.length) list = listSheets(this.sheets);
+      list = list.slice().sort((a, b) => a.partIndex - b.partIndex || b.area - a.area);
+      const ppm = Number($('#wtPpm').value) || 4;
+      const bleed = Number($('#wtBleed').value) || 5;
+      const project = `${this.baseName()} · ${this.engine.concept.name}`;
+      const vectorFor = (sh) => this.engine.layers
+        .filter((L) => L.visible && L.decal && L.decal.sheet && L.decal.sheet.name === sh.name && L.image && L.image.mime === 'image/svg+xml')
+        .map((L) => {
+          const [x, y, w, h] = L.decal.sheet.vb;
+          return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
+        });
+      const tpl = await wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
+      const zip = await JSZip.loadAsync(tpl);
+      const proof = await this.proofSheetBytes((f, name) => this.busy(`Proof sheet: ${name}…`, 0.6 + f * 0.35));
+      if (proof) zip.file('sponsor-proof.pdf', proof.pdf);
+      // colours: the scheme, base paint, team brand kit and every colour used by paint layers
+      const E = this.engine;
+      const lines = ['Colour list for ' + project, ''];
+      lines.push(`Base paint: ${E.base.color} (${E.base.finish || 'gloss'})`);
+      (E.concept.scheme || []).forEach((c, i) => lines.push(`${SLOTS[i] || 'Slot ' + (i + 1)}: ${c}`));
+      const used = new Map();
+      for (const L of E.layers) {
+        if (!L.visible) continue;
+        const cols = [L.color, L.pattern && L.pattern.colorA, L.pattern && L.pattern.colorB, L.stripe && L.stripe.color, L.stripe && L.stripe.outline].filter((c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c));
+        for (const c of cols) used.set(c.toLowerCase(), [...(used.get(c.toLowerCase()) || []), L.name]);
+      }
+      if (used.size) {
+        lines.push('', 'Colours used by layers:');
+        for (const [c, ls] of used) lines.push(`${c}  (${[...new Set(ls)].slice(0, 6).join(', ')})`);
+      }
+      const kit = this.brandKit;
+      if (kit && kit.colours && kit.colours.length) lines.push('', 'Team colours:', ...kit.colours.map((c) => `${c.hex}  ${c.name || ''}`));
+      lines.push('', 'Match printed colours to these hex values; ask for a printed proof strip before the full run.');
+      zip.file('colours.txt', lines.join('\r\n'));
+      // panel list
+      const rows = [['panel', 'part', 'cut width mm', 'cut height mm', 'surface area m2', 'mirror twin']];
+      for (const sh of list) {
+        const twin = sh.mirror != null && this.sheets[sh.mirror] && this.sheets[sh.mirror] !== sh ? this.sheets[sh.mirror].name : '';
+        rows.push([sh.name, sh.part, Math.round(sh.w + 2 * bleed), Math.round(sh.h + 2 * bleed), (sh.area / 1e6).toFixed(3), twin]);
+      }
+      zip.file('panels.csv', rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n'));
+      const totalArea = list.reduce((s, sh) => s + sh.area, 0) / 1e6;
+      zip.file('ORDER-SHEET.txt', [
+        `Print order - ${project}`,
+        `Date: ${new Date().toLocaleDateString()}`,
+        '',
+        `Panels: ${list.length} (cut sizes include ${bleed} mm bleed on every side), total surface ${totalArea.toFixed(2)} m2.`,
+        `Print resolution: ${ppm} px/mm (${Math.round(ppm * 25.4)} dpi) at 1:1 scale.`,
+        proof ? `Logos: ${proof.count} placements of ${proof.logos} logos, see sponsor-proof.pdf.` : 'Logos: none placed.',
+        '',
+        'Files:',
+        '  wrap-templates.pdf  every panel at 1:1, magenta cut line on its own "CutContour" path, seam labels, 100 mm scale bar',
+        '  svg/                one vector file per panel (CutContour layer for the plotter)',
+        '  png/                raw artwork per panel',
+        '  sponsor-proof.pdf   where each logo goes and its size, for sponsor sign-off',
+        '  colours.txt         every colour used, as hex',
+        '  panels.csv          panel list with cut sizes and areas',
+        '',
+        'Recommended: cast wrap vinyl with air-release adhesive and gloss or matte laminate to match the finish.',
+      ].join('\r\n'));
+      const data = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+      const p = await files.saveFile({ kind: 'zip', defaultName: `${this.baseName()}_print_pack.zip`, data });
+      if (p) this.status(`Saved the print-shop pack: ${list.length} panels${proof ? `, ${proof.count} logo placements` : ''}.`);
+    });
+  }
+
   async exportTextures() {
     if (!this.requireModel()) return;
     await this.withBusy('Exporting texture maps…', async () => {
@@ -1241,6 +1362,14 @@ class App {
   renderPalettes() {
     const box = $('#paletteList');
     box.innerHTML = '';
+    for (const p of (this.brandKit && this.brandKit.palettes) || []) {
+      const d = document.createElement('div');
+      d.className = 'pal team';
+      d.title = 'Team brand kit palette: swap the livery to it';
+      d.innerHTML = `<span class="chips">${p.colors.map((c) => `<span style="background:${c}"></span>`).join('')}</span><span class="pname">${escapeHtml(p.name)}</span><span class="muted">team</span>`;
+      d.onclick = () => this.applyScheme(p.colors);
+      box.appendChild(d);
+    }
     this.palettes.forEach((p, i) => {
       const d = document.createElement('div');
       d.className = 'pal';
@@ -1760,7 +1889,7 @@ class App {
     }
     const box = this.hasModel ? this.viewport.carBox : new THREE.Box3(new THREE.Vector3(-1.4, 0, -0.7), new THREE.Vector3(1.4, 1.1, 0.7));
     const zone = this.hasModel ? stickerZone(this.viewport, this.parts) : null;
-    return planInstructions({ parts: this.parts, box, panels: this.hasModel ? this.getPanels() : [], sheets: this.hasModel ? listSheets(this.sheets) : [], allSheets: this.sheets, sponsors, palettes: this.palettes, fsae: rulesText(this.rules, zone), cockpit: this.hasModel ? cockpitText(this.cockpit, box) : '' });
+    return planInstructions({ parts: this.parts, box, panels: this.hasModel ? this.getPanels() : [], sheets: this.hasModel ? listSheets(this.sheets) : [], allSheets: this.sheets, sponsors, palettes: [...((this.brandKit && this.brandKit.palettes) || []), ...this.palettes], fsae: rulesText(this.rules, zone), cockpit: this.hasModel ? cockpitText(this.cockpit, box) : '' }) + brandText(this.brandKit);
   }
 
   async copyPlanPrompt() {
@@ -2513,6 +2642,79 @@ class App {
       leg.querySelector('.ticks').innerHTML = '<span>4+</span><span>1</span><span>0.35</span><span>0.12</span>';
     }
     this.status(mode === 'stretch' ? 'Wrap stretch: green panels go on flat; yellow and red areas stretch the vinyl (keep logos and fine text off them).' : mode === 'detail' ? 'Texture detail: blue and green are sharp, orange and red are blurry up close. A 4096 texture (Car tab) doubles detail.' : '');
+  }
+
+  // ------------------------------------------------------------------ symmetry
+  /** Copy a paint layer's left side onto the right (or the reverse), or swap the sides. One undo step. */
+  async symmetrize(mode) {
+    if (!this.requireModel()) return;
+    const E = this.engine;
+    const L = E.active;
+    if (!L) return this.status('Select a layer first.');
+    if (L.type !== 'paint') {
+      if (L.type === 'decal' || L.type === 'stripe') return this.status(`"${L.name}" is not paint: tick Mirror in its layer properties, or use Mirror copy (Shift+M) for an independent copy on the other side.`);
+      return this.status(`"${L.name}" is a ${L.type} layer: it already follows the car's symmetry settings. Symmetrize works on paint layers.`);
+    }
+    await this.withBusy(mode === 'flip' ? 'Swapping sides…' : 'Mirroring paint…', async () => {
+      const { symmetrizePixels } = await import('./paint/symmetry.js');
+      const snap = E.snapshot(L);
+      const { pixels, changed } = symmetrizePixels(E, E.readLayer(L), mode);
+      E.writeLayer(L, pixels, E.size);
+      E.rasterLabel = mode === 'flip' ? `Swap sides of ${L.name}` : `Symmetrize ${L.name}`;
+      E.pushRasterUndo(L, snap);
+      E.layersChanged();
+      this.status(changed ? (mode === 'flip' ? `Swapped the left and right side of ${L.name}.` : `Copied the ${mode === 'left-to-right' ? 'left' : 'right'} side of ${L.name} onto the ${mode === 'left-to-right' ? 'right' : 'left'} side.`) : 'Nothing to mirror.');
+    });
+  }
+
+  /** An independent copy of a decal, stripe or wrap-sheet logo on the other side of the car. */
+  mirrorCopy() {
+    if (!this.requireModel()) return;
+    const E = this.engine;
+    const L = E.active;
+    if (!L) return this.status('Select a layer first.');
+    const flip = (v) => new THREE.Vector3(v.x, v.y, -v.z);
+    if (L.type === 'decal' && L.decal && !L.decal.sheet) {
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      E.updateDecal(c, { center: flip(L.decal.center), dir: flip(L.decal.dir), up: flip(L.decal.up), mirror: false, rotation: -(L.decal.rotation || 0) });
+      E.endGroup();
+      if (L.decal.mirror) this.status(`${L.name} was already mirrored, so the copy now sits on top of the mirrored one: untick Mirror on ${L.name} to edit the sides separately.`);
+      else this.status(`Copied ${L.name} to the other side. Edit either side on its own.`);
+      return;
+    }
+    if (L.type === 'decal' && L.decal && L.decal.sheet) {
+      const sh = this.sheets.find((s) => s.name === L.decal.sheet.name);
+      const twin = sh && sh.mirror != null ? this.sheets[sh.mirror] : null;
+      if (!twin || twin === sh) return this.status(`${L.decal.sheet.name} has no mirror-twin panel.`);
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      const [x, y, w, h] = L.decal.sheet.vb;
+      // twin panels are unrolled seen from outside, so left and right swap
+      c.decal.sheet = { name: twin.name, id: twin.id, vb: [twin.w - x - w, y, w, h] };
+      c.decal.mirror = false;
+      c.decal.flipX = !L.decal.flipX;
+      E.renderSheetDecal(c);
+      E.layersChanged();
+      E.endGroup();
+      return this.status(`Copied ${L.name} to ${twin.name}.`);
+    }
+    if (L.type === 'stripe' && L.stripe) {
+      E.beginGroup(`Mirror copy of ${L.name}`);
+      const c = E.duplicateLayer(L);
+      c.name = `${L.name} (other side)`;
+      const st = JSON.parse(JSON.stringify(L.stripe));
+      st.pts = st.pts.map(([x, y, z]) => [x, y, -z]);
+      if (st.nrms) st.nrms = st.nrms.map(([x, y, z]) => [x, y, -z]);
+      st.mirror = false;
+      E.updateStripe(c, st);
+      E.endGroup();
+      return this.status(`Copied ${L.name} to the other side.`);
+    }
+    if (L.type === 'paint') return this.symmetrize('left-to-right');
+    this.status(`${L.name} can't be mirror-copied; patterns follow the car's symmetry already.`);
   }
 
   // ------------------------------------------------------------------ surface stripes
@@ -3429,6 +3631,7 @@ class App {
         return this.showPopup(this.menuItems('add'), m.x, m.y);
       }
       if (e.shiftKey && k === 'd') return this.command('layerDup');
+      if (e.shiftKey && k === 'm') return this.command('mirrorCopy');
       if (e.altKey && k === 'h') return e.preventDefault(), this.command('layerShowAll');
       if (e.code === 'Space' && !this.spaceDown) {
         this.spaceDown = true;
@@ -3502,6 +3705,17 @@ function estimateTexelDensity(parts, size) {
 
 function wrapDeg(d) {
   return ((((d + 180) % 360) + 360) % 360) - 180;
+}
+
+/** The team brand kit, as a section of the AI instructions. */
+function brandText(kit) {
+  if (!kit) return '';
+  const lines = [];
+  if (kit.colours && kit.colours.length) lines.push(`Team colours: ${kit.colours.map((c) => `${c.name ? c.name + ' ' : ''}${c.hex}`).join(', ')}.`);
+  if (kit.palettes && kit.palettes.length) lines.push(`Team palettes (Primary, Secondary, Accent, Dark): ${kit.palettes.map((p) => `${p.name} [${p.colors.join(', ')}]`).join('; ')}.`);
+  if (kit.fonts) lines.push(`Lettering style: ${kit.fonts}.`);
+  if (kit.notes) lines.push(kit.notes);
+  return lines.length ? `\n\nTEAM BRAND KIT (the team's own identity: use it unless the brief says otherwise)\n${lines.join('\n')}\n` : '';
 }
 
 function escapeHtml(s) {
