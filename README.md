@@ -3,6 +3,28 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.4 (speed)
+
+Faster loading and painting, with exactly the same preview: every change below gives bit-for-bit the same
+geometry, textures and pixels as 1.3.1 (checked by comparing both versions).
+
+- **Car preparation on all CPU cores**: unrolling the wrap sheets and matching left/right sides run in a pool
+  of background workers, so the window stays responsive while a car loads.
+- **Prepared-car cache**: re-importing the exact same CAD file (same quality and texture size), or loading
+  the demo car again, skips tessellation and unrolling (kept on this computer, last 6 cars). A changed file
+  always gets a fresh preparation and a blank livery; nothing carries over.
+- **Faster start-up**: V8 keeps the compiled app code between launches, rarely used tools (video, wrap
+  templates, Blender export, GLB/STL/OBJ readers) load when first used, the desktop app never loads the web
+  team library, and the CAD reader and workers warm up in the background after start-up.
+- **No first-use hitches**: paint and view shaders compile in the background (parallel shader compile).
+- **Snappier brush strokes**: while you paint, only the parts of the texture the brush can reach are
+  recomputed (about 3.5x less GPU work per frame at 2048 px, 4x at 4096 px); the whole texture is redone
+  when the stroke ends. Brush dabs and decal drags also show one frame sooner.
+- **Faster picking**: every surface ray cast stops at the nearest hit (BVH), e.g. for rule checks and AI
+  plan placement.
+- **Web version**: a service worker keeps the app and demo car on the device, so repeat visits load from
+  disk (and it opens offline). The team library always comes from the network.
+
 ## New in 1.3.1
 
 - **Cleaner wrap sheets**: sheets are now split by how much the vinyl actually stretches in any direction

@@ -3,13 +3,20 @@ importScripts('./occt-import-js.js');
 
 let occtPromise = null;
 
+function reader() {
+  if (!occtPromise) occtPromise = occtimportjs({ locateFile: (p) => './' + p });
+  return occtPromise;
+}
+
 onmessage = async (ev) => {
-  const { id, format, buffer, params } = ev.data;
+  const { id, format, buffer, params, warm } = ev.data;
+  if (warm) {
+    // Load and compile the 7.6 MB reader ahead of the first import.
+    reader().catch(() => (occtPromise = null));
+    return;
+  }
   try {
-    if (!occtPromise) {
-      occtPromise = occtimportjs({ locateFile: (p) => './' + p });
-    }
-    const occt = await occtPromise;
+    const occt = await reader();
     postMessage({ id, progress: 'Tessellating CAD geometry…' });
     const bytes = new Uint8Array(buffer);
     const result = format === 'iges' ? occt.ReadIgesFile(bytes, params) : occt.ReadStepFile(bytes, params);

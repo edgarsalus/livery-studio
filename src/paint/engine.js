@@ -1,6 +1,7 @@
 // The paint engine: layers stored in one UV atlas, painted from any camera (3D perspective or 2D
 // orthographic views), with decals, symmetry, finishes (gloss/matte/metal), undo and compositing.
 import * as THREE from 'three';
+import { firstHit } from '../model/pick.js';
 import { GpuPass, makeTarget, rawMaterial, hexToRgb } from './gpu.js';
 import * as S from './shaders.js';
 
@@ -76,6 +77,8 @@ export class PaintEngine {
     this.stroke = null;
     this.cacheDirty = true;
     this.finalDirty = true;
+    this.finalRects = []; // atlas rectangles to redo while a brush stroke is in progress
+    this.partialUpdates = true; // false: always redo the whole atlas (same result, slower)
     this.listeners = new Set();
     this.sceneSize = 3;
     // Cockpit opening (driver's hole): shown in plain base paint. Shared by the final composite and the coverage check.
@@ -214,6 +217,27 @@ export class PaintEngine {
   }
 
   // ---------- atlas / model ----------
+  /**
+   * Compile every paint/composite shader in the background (KHR_parallel_shader_compile) so the first stroke,
+   * fill or layer change doesn't stall while the GPU driver compiles. Same shaders, so the output is unchanged.
+   */
+  warmShaders() {
+    const r = this.renderer;
+    if (!r.compileAsync) return Promise.resolve();
+    const tmp = new THREE.Scene();
+    for (const m of Object.values(this.mats)) if (m && m.isMaterial) tmp.add(new THREE.Mesh(this.gpu.mesh.geometry, m));
+    const prev = r.getRenderTarget();
+    try {
+      r.setRenderTarget(this.tmpRT); // the paint shaders always draw into render targets
+      return r.compileAsync(tmp, this.gpu.camera).catch(() => {});
+    } catch (err) {
+      console.warn('Shader warm-up failed', err);
+      return Promise.resolve();
+    } finally {
+      r.setRenderTarget(prev);
+    }
+  }
+
   allocAtlas(size) {
     const old = [this.posRT, this.nrmRT, this.seamRT, this.maskRT, this.tmpRT, this.belowC, this.belowO, this.aboveC, this.aboveO, this.chainA, this.chainB, this.outColor, this.outOrm, this.outFx];
     old.forEach((rt) => rt && rt.dispose());
@@ -268,6 +292,269 @@ export class PaintEngine {
       this.occluderScene.add(o);
     }
     this.bakeSurface();
+    this.regions = null; // rebuilt by prepareStrokeRegions() when the app is idle
+    this.regionMeshes = paintable;
+  }
+
+  /**
+   * Atlas tiles for partial updates while painting: for every TILE x TILE block of texels, a bounding sphere of the
+   * car surface stored in it. A brush dab then only recomputes the tiles whose sphere can reach it on screen.
+   */
+  computeRegions(paintable) {
+    const size = this.size;
+    const T = size >= 4096 ? 32 : 16;
+    const n = size / T;
+    const bmin = new Float32Array(n * n * 3).fill(Infinity);
+    const bmax = new Float32Array(n * n * 3).fill(-Infinity);
+    const nmin = new Float32Array(n * n * 3).fill(Infinity);
+    const nmax = new Float32Array(n * n * 3).fill(-Infinity);
+    const N = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const nrmMat = new THREE.Matrix3();
+    const growN = (ti) => {
+      const k = ti * 3;
+      for (const v of N) {
+        if (v.x < nmin[k]) nmin[k] = v.x;
+        if (v.y < nmin[k + 1]) nmin[k + 1] = v.y;
+        if (v.z < nmin[k + 2]) nmin[k + 2] = v.z;
+        if (v.x > nmax[k]) nmax[k] = v.x;
+        if (v.y > nmax[k + 1]) nmax[k + 1] = v.y;
+        if (v.z > nmax[k + 2]) nmax[k + 2] = v.z;
+      }
+    };
+    const P = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const U = [0, 0, 0], V = [0, 0, 0];
+    const q = new THREE.Vector3();
+    const tmin = new THREE.Vector3(), tmax = new THREE.Vector3();
+    const grow = (ti, x0, y0, z0, x1, y1, z1) => {
+      const k = ti * 3;
+      if (x0 < bmin[k]) bmin[k] = x0;
+      if (y0 < bmin[k + 1]) bmin[k + 1] = y0;
+      if (z0 < bmin[k + 2]) bmin[k + 2] = z0;
+      if (x1 > bmax[k]) bmax[k] = x1;
+      if (y1 > bmax[k + 1]) bmax[k + 1] = y1;
+      if (z1 > bmax[k + 2]) bmax[k + 2] = z1;
+    };
+    for (const m of paintable) {
+      const g = m.geometry;
+      const pos = g.getAttribute('position');
+      const uv = g.getAttribute('uv');
+      const nrm = g.getAttribute('normal');
+      if (!pos || !uv || !g.index) continue;
+      nrmMat.getNormalMatrix(m.matrixWorld);
+      const idx = g.index.array;
+      for (let t = 0; t < idx.length; t += 3) {
+        for (let j = 0; j < 3; j++) {
+          const vi = idx[t + j];
+          P[j].fromBufferAttribute(pos, vi).applyMatrix4(m.matrixWorld);
+          if (nrm) N[j].fromBufferAttribute(nrm, vi).applyMatrix3(nrmMat).normalize();
+          else N[j].set(0, 0, 0); // unknown: no back-face culling for this tile
+          U[j] = uv.getX(vi) * size;
+          V[j] = uv.getY(vi) * size;
+        }
+        tmin.copy(P[0]).min(P[1]).min(P[2]);
+        tmax.copy(P[0]).max(P[1]).max(P[2]);
+        const tx0 = Math.max(0, Math.floor(Math.min(U[0], U[1], U[2]) / T));
+        const tx1 = Math.min(n - 1, Math.floor(Math.max(U[0], U[1], U[2]) / T));
+        const ty0 = Math.max(0, Math.floor(Math.min(V[0], V[1], V[2]) / T));
+        const ty1 = Math.min(n - 1, Math.floor(Math.max(V[0], V[1], V[2]) / T));
+        if (tx1 < tx0 || ty1 < ty0) continue;
+        for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) growN(ty * n + tx);
+        const du1 = U[1] - U[0], dv1 = V[1] - V[0], du2 = U[2] - U[0], dv2 = V[2] - V[0];
+        const det = du1 * dv2 - du2 * dv1;
+        if ((tx0 === tx1 && ty0 === ty1) || Math.abs(det) < 1e-9) {
+          for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) grow(ty * n + tx, tmin.x, tmin.y, tmin.z, tmax.x, tmax.y, tmax.z);
+          continue;
+        }
+        // Big triangle over several tiles: the part in each tile lies inside the image of the tile's corners.
+        for (let ty = ty0; ty <= ty1; ty++) {
+          for (let tx = tx0; tx <= tx1; tx++) {
+            let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+            for (let c = 0; c < 4; c++) {
+              const du = (c & 1 ? tx + 1 : tx) * T - U[0];
+              const dv = (c & 2 ? ty + 1 : ty) * T - V[0];
+              const a = (du * dv2 - du2 * dv) / det;
+              const b = (du1 * dv - du * dv1) / det;
+              q.copy(P[0]).addScaledVector(P[1].clone().sub(P[0]), a).addScaledVector(P[2].clone().sub(P[0]), b);
+              x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); z0 = Math.min(z0, q.z);
+              x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); z1 = Math.max(z1, q.z);
+            }
+            grow(ty * n + tx, Math.max(x0, tmin.x), Math.max(y0, tmin.y), Math.max(z0, tmin.z), Math.min(x1, tmax.x), Math.min(y1, tmax.y), Math.min(z1, tmax.z));
+          }
+        }
+      }
+    }
+    // Bounding spheres, with a little margin.
+    const margin = this.sceneSize * 0.002;
+    const list = [];
+    for (let i = 0; i < n * n; i++) {
+      const k = i * 3;
+      if (bmin[k] > bmax[k]) continue;
+      const cx = (bmin[k] + bmax[k]) / 2, cy = (bmin[k + 1] + bmax[k + 1]) / 2, cz = (bmin[k + 2] + bmax[k + 2]) / 2;
+      const r = Math.hypot(bmax[k] - cx, bmax[k + 1] - cy, bmax[k + 2] - cz) + margin;
+      // Normal cone (axis + sine of its half-angle) from the box around the tile's vertex normals; sin = 2: no cone.
+      let ax = 0, ay = 0, az = 0, sin = 2;
+      const lo = [nmin[k], nmin[k + 1], nmin[k + 2]], hi = [nmax[k], nmax[k + 1], nmax[k + 2]];
+      const holdsZero = lo.every((v, j) => v <= 1e-3 && hi[j] >= -1e-3);
+      if (!holdsZero) {
+        const a = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2).normalize();
+        let minDot = 1;
+        for (let c = 0; c < 8; c++) {
+          const v = new THREE.Vector3(c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]);
+          const len = v.length();
+          minDot = len < 1e-6 ? -1 : Math.min(minDot, v.dot(a) / len);
+        }
+        if (minDot > 0.05) {
+          ax = a.x;
+          ay = a.y;
+          az = a.z;
+          sin = Math.sqrt(Math.max(0, 1 - minDot * minDot)) + 0.01;
+        }
+      }
+      list.push(i, cx, cy, cz, r, ax, ay, az, sin);
+    }
+    this.regions = { tile: T, n, pad: 0, data: Float64Array.from(list), deps: null };
+  }
+
+  /**
+   * Gutter texels between sheets copy their nearest sheet texel (seam padding), which can sit in another tile.
+   * Records, per tile, the other tiles whose gutters copy from it, so partial updates stay exact. Reads the seam map
+   * back in strips; called when the app is idle after a car is loaded. Until it has run, strokes redo the whole atlas.
+   */
+  prepareStrokeRegions() {
+    if (!this.regions && this.regionMeshes) this.computeRegions(this.regionMeshes);
+    const R = this.regions;
+    if (!R || R.deps) return;
+    const size = this.size, T = R.tile, n = R.n;
+    const strip = Math.min(size, 256);
+    const px = new Float32Array(size * strip * 4);
+    const pairs = new Set();
+    for (let y0 = 0; y0 < size; y0 += strip) {
+      this.renderer.readRenderTargetPixels(this.seamRT, 0, y0, size, strip, px);
+      for (let y = 0; y < strip; y++) {
+        const rowTile = ((y0 + y) / T | 0) * n;
+        let last = -1;
+        for (let x = 0; x < size; x++) {
+          const k = (y * size + x) * 4;
+          if (px[k + 3] < 0.5) continue;
+          const sx = Math.min(size - 1, Math.max(0, Math.floor(px[k] * size)));
+          const sy = Math.min(size - 1, Math.max(0, Math.floor(px[k + 1] * size)));
+          const src = (sy / T | 0) * n + (sx / T | 0);
+          const own = rowTile + (x / T | 0);
+          if (src === own) continue;
+          const key = src * n * n + own;
+          if (key !== last) pairs.add(key);
+          last = key;
+        }
+      }
+    }
+    const deps = new Map();
+    for (const key of pairs) {
+      const src = Math.floor(key / (n * n));
+      if (!deps.has(src)) deps.set(src, []);
+      deps.get(src).push(key % (n * n));
+    }
+    R.deps = deps;
+  }
+
+  /**
+   * Texel rectangles that the brush stamps can touch, or null for "anywhere" (then the whole atlas is redone).
+   * Conservative: a tile counts when the screen circle around its bounding sphere (or its mirror image) meets a stamp
+   * and not all of its surface faces away from the camera (the brush never paints back faces).
+   */
+  strokeRects(stamps, camera, mirror) {
+    const R = this.regions;
+    if (!R || !R.deps || !stamps.length) return null;
+    const aspect = this.mats.stamp.uniforms.aspect.value || 1;
+    camera.updateMatrixWorld();
+    const vp = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements;
+    const fx = Math.abs(camera.projectionMatrix.elements[0]);
+    const fy = Math.abs(camera.projectionMatrix.elements[5]);
+    const ortho = !!camera.isOrthographicCamera;
+    const S = stamps.map((s) => [s.x, s.y, s.z / aspect, s.z]);
+    const ax = this.mirrorAxis;
+    const cam = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+    const dir = camera.getWorldDirection(new THREE.Vector3());
+    const hit = (x, y, z, r, nx0, ny0, nz0, sin) => {
+      if (sin <= 1) {
+        // Every normal in the cone faces away from every point of the sphere: nothing here can take paint.
+        if (ortho) {
+          if (nx0 * dir.x + ny0 * dir.y + nz0 * dir.z > sin + 1e-3) return false;
+        } else {
+          const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+          if (nx0 * dx + ny0 * dy + nz0 * dz > sin * Math.hypot(dx, dy, dz) + r * (1 + sin)) return false;
+        }
+      }
+      const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+      let rx, ry;
+      if (ortho) {
+        rx = r * fx;
+        ry = r * fy;
+      } else {
+        if (w - r <= 1e-6) return true; // reaches the camera plane: can't bound it on screen
+        rx = (r * fx) / (w - r);
+        ry = (r * fy) / (w - r);
+      }
+      const nx = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / w;
+      const ny = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / w;
+      for (const [sx, sy, srx, sry] of S) if (Math.abs(nx - sx) <= rx + srx && Math.abs(ny - sy) <= ry + sry) return true;
+      return false;
+    };
+    const { n, tile, pad, data } = R;
+    const on = new Uint8Array(n * n);
+    let count = 0;
+    const m = (v, j) => (ax === j ? -v : v);
+    for (let i = 0; i < data.length; i += 9) {
+      const x = data[i + 1], y = data[i + 2], z = data[i + 3], r = data[i + 4];
+      const nx0 = data[i + 5], ny0 = data[i + 6], nz0 = data[i + 7], sin = data[i + 8];
+      let h = hit(x, y, z, r, nx0, ny0, nz0, sin);
+      if (!h && mirror) h = hit(m(x, 0), m(y, 1), m(z, 2), r, m(nx0, 0), m(ny0, 1), m(nz0, 2), sin);
+      if (h && !on[data[i]]) {
+        on[data[i]] = 1;
+        count++;
+      }
+    }
+    // Gutter texels elsewhere that copy from the tiles hit.
+    for (let i = 0; i < data.length; i += 9) {
+      const deps = on[data[i]] === 1 && R.deps.get(data[i]);
+      if (deps) for (const t of deps) if (!on[t]) (on[t] = 2), count++;
+    }
+    if (!count) return [];
+    if (count > n * n * 0.4) return null;
+    // Merge hit tiles into few rectangles (each is one draw): runs along each row, bridging one-tile gaps,
+    // then runs on the next row that mostly overlap an open rectangle extend it.
+    const rects = [];
+    let open = [];
+    for (let ty = 0; ty <= n; ty++) {
+      const runs = [];
+      if (ty < n) {
+        for (let tx = 0; tx < n; tx++) {
+          if (!on[ty * n + tx]) continue;
+          const last = runs[runs.length - 1];
+          if (last && tx - last[1] <= 2) last[1] = tx;
+          else runs.push([tx, tx]);
+        }
+      }
+      const next = [];
+      for (const [x0, x1] of runs) {
+        const i = open.findIndex((r) => {
+          const u0 = Math.min(r.x0, x0), u1 = Math.max(r.x1, x1);
+          return x0 <= r.x1 && x1 >= r.x0 && u1 - u0 + 1 <= 1.1 * Math.max(r.x1 - r.x0 + 1, x1 - x0 + 1);
+        });
+        if (i >= 0) {
+          const r = open.splice(i, 1)[0];
+          next.push({ x0: Math.min(r.x0, x0), x1: Math.max(r.x1, x1), y0: r.y0, y1: ty });
+        } else next.push({ x0, x1, y0: ty, y1: ty });
+      }
+      rects.push(...open);
+      open = next;
+    }
+    const size = this.size;
+    const out = rects.map(({ x0, x1, y0, y1 }) => {
+      const a = Math.max(0, x0 * tile - pad), b = Math.max(0, y0 * tile - pad);
+      const c = Math.min(size, (x1 + 1) * tile + pad), d = Math.min(size, (y1 + 1) * tile + pad);
+      return [a, b, c - a, d - b];
+    });
+    return out.length > 64 ? null : out;
   }
 
   bakeSurface() {
@@ -677,13 +964,17 @@ export class PaintEngine {
     const s = this.stroke;
     if (!s || !s.queue.length) return;
     const st = this.mats.stamp;
+    // Only the sheets these stamps can reach change: redo just their part of the atlas (identical result).
+    const rects = this.partialUpdates ? this.strokeRects(s.queue, s.camera, s.opts.mirror) : null;
     while (s.queue.length) {
       const batch = s.queue.splice(0, 64);
       batch.forEach((v, i) => st.uniforms.stamps.value[i].copy(v));
       st.uniforms.stampCount.value = batch.length;
-      this.gpu.run(st, this.maskRT);
+      if (rects && !rects.length) continue;
+      this.gpu.run(st, this.maskRT, { rects });
     }
-    this.finalDirty = true;
+    if (!rects) this.finalDirty = true;
+    else if (rects.length) this.finalRects.push(...rects);
   }
 
   endStroke() {
@@ -968,7 +1259,7 @@ export class PaintEngine {
       const o = d.center.clone().addScaledVector(ax, ox * d.width).addScaledVector(ay, oy * d.width * d.aspect).addScaledVector(d.dir, -d.depth / 2);
       ray.set(o, d.dir.clone().normalize());
       ray.far = d.depth;
-      const hit = ray.intersectObjects(meshes, false)[0];
+      const hit = firstHit(ray, meshes);
       if (!hit || !hit.uv) continue;
       const px = this.sampleColor(hit.uv);
       sum[0] += px[0] / 255; sum[1] += px[1] / 255; sum[2] += px[2] / 255;
@@ -1452,7 +1743,7 @@ export class PaintEngine {
   }
 
   /** Final composite into the given targets (null to skip one). */
-  runFinal(colorTarget, ormTarget, toLinear, fxTarget = null) {
+  runFinal(colorTarget, ormTarget, toLinear, fxTarget = null, rects = null) {
     const f = this.mats.final;
     const u = f.uniforms;
     const L = this.active;
@@ -1485,7 +1776,7 @@ export class PaintEngine {
       u.belowTex.value = [this.belowC, this.belowO, this.belowF][mode].texture;
       u.aboveTex.value = [this.aboveC, this.aboveO, this.aboveF][mode].texture;
       u.finish.value.copy(this.finishVec(L ? L.finish : 'gloss', mode));
-      this.gpu.run(f, targets[mode]);
+      this.gpu.run(f, targets[mode], { rects });
     }
   }
 
@@ -1495,6 +1786,13 @@ export class PaintEngine {
     if (this.finalDirty) {
       this.runFinal(this.outColor, this.outOrm, true, this.outFx);
       this.finalDirty = false;
+      this.finalRects.length = 0;
+      return true;
+    }
+    if (this.finalRects.length) {
+      // Brush stroke in progress: only the touched sheets changed.
+      this.runFinal(this.outColor, this.outOrm, true, this.outFx, this.finalRects.slice());
+      this.finalRects.length = 0;
       return true;
     }
     return false;

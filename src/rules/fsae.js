@@ -3,6 +3,7 @@
 // are here: vehicle number VE.1.1, school name VE.1.2, SAE logo VE.1.3, inspection sticker space VE.1.4 / IN.15.2,
 // and the electrical symbol next to the master switch / shutdown buttons (IC.9.1.3, EV.8.10.5).
 import * as THREE from 'three';
+import { firstHit } from '../model/pick.js';
 
 export const RULEBOOK = 'Formula SAE Rules 2027 (V1.0, 1 Sept 2026)';
 
@@ -145,7 +146,7 @@ export function stickerZone(viewport, parts) {
   const noseIdx = partIndexByName(parts, /nose/i);
   const hit = (x, z) => {
     ray.set(new THREE.Vector3(x, box.max.y + 1, z), down);
-    const h = ray.intersectObjects(meshes, false)[0];
+    const h = firstHit(ray, meshes);
     if (!h) return null;
     const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
     return { p: h.point, n, part: h.object.userData.partIndex };
@@ -400,7 +401,7 @@ export function flatShare(viewport, c, d) {
     for (let j = 0; j < 5; j++) {
       const o = c.center.clone().addScaledVector(right, ((i + 0.5) / 7 - 0.5) * w * 0.94).addScaledVector(up, ((j + 0.5) / 5 - 0.5) * h * 0.94).addScaledVector(dir, -0.5);
       ray.set(o, dir);
-      const hit = ray.intersectObjects(meshes, false)[0];
+      const hit = firstHit(ray, meshes);
       n++;
       if (!hit) continue;
       const nn = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);

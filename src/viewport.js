@@ -261,6 +261,32 @@ export class Viewport {
     this.needsRender = true;
   }
 
+  /**
+   * Compile the car's shaders for every view mode (shaded, flat 2D, heat-map) in the background, both for drawing
+   * straight to the screen and through the high-quality pipeline, so switching views doesn't hitch the first time.
+   */
+  warmShaders() {
+    const r = this.renderer;
+    if (!r.compileAsync || !this.paintMeshes.length) return Promise.resolve();
+    const geo = this.paintMeshes[0].geometry;
+    const tmp = new THREE.Scene();
+    for (const m of [this.material, this.flatMaterial, this.heatMaterial, this.otherMaterial]) tmp.add(new THREE.Mesh(geo, m));
+    const jobs = [];
+    const prev = r.getRenderTarget();
+    try {
+      jobs.push(r.compileAsync(tmp, this.camera3d, this.scene));
+      if (this.composer) {
+        r.setRenderTarget(this.composer.readBuffer);
+        jobs.push(r.compileAsync(tmp, this.camera3d, this.scene));
+      }
+    } catch (err) {
+      console.warn('Shader warm-up failed', err);
+    } finally {
+      r.setRenderTarget(prev);
+    }
+    return Promise.all(jobs).catch(() => {});
+  }
+
   liveMaterial() {
     if (this.heatMode) return this.heatMaterial;
     return this.mode === '2d' && this.flat2d ? this.flatMaterial : this.material;
@@ -426,8 +452,9 @@ export class Viewport {
 
   frame() {
     const controlsMoved = this.controls.update();
-    const texChanged = this.engine ? this.engine.update() : false;
+    // Brush stamps and decal drags first, so their result shows in this frame rather than the next one.
     if (this.onFrame) this.onFrame();
+    const texChanged = this.engine ? this.engine.update() : false;
     if (controlsMoved || texChanged || this.needsRender) {
       this.draw(this.camera, this.width, this.height);
       this.needsRender = false;

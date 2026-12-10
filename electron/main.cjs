@@ -11,7 +11,8 @@ const isDev = process.argv.includes('--dev');
 const DIST = path.join(__dirname, '..', 'dist');
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
+  // codeCache: V8 keeps the compiled app code between launches, so start-up skips re-parsing the scripts.
+  { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true } },
 ]);
 
 const MIME = { '.wasm': 'application/wasm', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css' };
@@ -32,6 +33,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      v8CacheOptions: 'bypassHeatCheck', // cache compiled code from the first launch, not only after several
     },
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

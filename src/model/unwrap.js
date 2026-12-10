@@ -172,13 +172,22 @@ function shelfPack(charts, s, size, pad) {
  * @returns {{texelsPerMetre:number, charts:number, sheets:Array}}
  */
 export function unwrapParts(parts, atlasSize) {
+  const wrapped = parts.map((p) => (p.paintable === false ? null : wrapPart(p.geometry, p.name)));
+  return finishUnwrap(parts, assembleUnwrap(parts, wrapped, atlasSize));
+}
+
+/**
+ * Second half of unwrapParts: packs the wrap sheets of every part (wrapped[i] = wrapPart result or null) into the
+ * atlas and replaces each part's geometry. Mirror coordinates and joins come after, in finishUnwrap.
+ */
+export function assembleUnwrap(parts, wrapped, atlasSize) {
   // Wide gutters between charts so mipmaps (distant and grazing views) don't blend in a neighbouring chart's paint.
   const pad = atlasSize >= 4096 ? 16 : 8;
   const all = [];
   const sheets = [];
   const perPart = parts.map((p, pi) => {
-    if (p.paintable === false) return null;
-    const res = wrapPart(p.geometry, p.name);
+    if (p.paintable === false || !wrapped[pi]) return null;
+    const res = wrapped[pi];
     res.charts = res.sheets.map((sh) => {
       sh.id = sheets.length;
       sh.partIndex = pi;
@@ -261,14 +270,60 @@ export function unwrapParts(parts, atlasSize) {
     p.geometry = g;
     src.dispose();
   });
-  addMirrorSheets(parts, sheets);
+  return { texelsPerMetre: s, charts: all.length, sheets };
+}
+
+/** Last step: mirror coordinates (msheet) and seam joins. mirrorFn(pi) may return a precomputed msheet array. */
+export function finishUnwrap(parts, stats, mirrorFn = null) {
+  const { sheets } = stats;
+  addMirrorSheets(parts, sheets, mirrorFn);
   const joins = sheetJoins(parts);
   for (const sh of sheets) sh.joins = [];
   for (const j of joins) {
     sheets[j.a].joins.push({ to: j.b, length: j.length, pts: j.pts });
     sheets[j.b].joins.push({ to: j.a, length: j.length, pts: j.pts.map(([xa, ya, xb, yb]) => [xb, yb, xa, ya]) });
   }
-  return { texelsPerMetre: s, charts: all.length, sheets };
+  return stats;
+}
+
+/**
+ * msheet values of one part: for each vertex, the sheet point (x, y, sheet id + 1) at its mirror image across the
+ * centre plane. `locators` caches SheetLocators by part index between calls.
+ */
+export function mirrorSheetAttr(parts, pi, locators = new Map()) {
+  const locFor = (i) => {
+    if (!locators.has(i)) locators.set(i, new SheetLocator(parts[i].geometry, parts[i].geometry.getAttribute('sheet')));
+    return locators.get(i);
+  };
+  const p = parts[pi];
+  const g = p.geometry;
+  const pos = g.getAttribute('position');
+  const out = new Float32Array(pos.count * 3);
+  if (p.paintable !== false && g.getAttribute('sheet')) {
+    const mi = mirrorPartIndex(parts, pi);
+    const L = locFor(mi);
+    const v = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    const nrm = g.getAttribute('normal');
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i);
+      v.z = -v.z;
+      if (nrm) {
+        n.fromBufferAttribute(nrm, i);
+        n.z = -n.z;
+      }
+      const r = L.lookup(v, 0.03, nrm ? n : null);
+      if (r) out.set([r[0], r[1], Math.round(r[2])], i * 3);
+    }
+  }
+  return out;
+}
+
+/** The part whose geometry holds the mirror image of part pi (its L/R twin, or itself). */
+export function mirrorPartIndex(parts, pi) {
+  const want = mirrorName(parts[pi].name);
+  const mi = parts.findIndex((q, j) => j !== pi && q.paintable !== false && q.name === want);
+  return mi < 0 ? pi : mi;
 }
 
 const mirrorName = (n) => n.replace(/\b(L|R|Left|Right|LH|RH)\b/g, (m) => ({ L: 'R', R: 'L', Left: 'Right', Right: 'Left', LH: 'RH', RH: 'LH' })[m]);
@@ -277,36 +332,11 @@ const mirrorName = (n) => n.replace(/\b(L|R|Left|Right|LH|RH)\b/g, (m) => ({ L: 
  * For every vertex, the sheet point at its mirror image across the centre plane (attribute `msheet`), so artwork
  * on one side can be mirrored exactly onto the other side (or the other half of a symmetric sheet).
  */
-export function addMirrorSheets(parts, sheets) {
+export function addMirrorSheets(parts, sheets, mirrorFn = null) {
   const locators = new Map();
-  const locFor = (pi) => {
-    if (!locators.has(pi)) locators.set(pi, new SheetLocator(parts[pi].geometry, parts[pi].geometry.getAttribute('sheet')));
-    return locators.get(pi);
-  };
   parts.forEach((p, pi) => {
-    const g = p.geometry;
-    const pos = g.getAttribute('position');
-    const out = new Float32Array(pos.count * 3);
-    if (p.paintable !== false && g.getAttribute('sheet')) {
-      const want = mirrorName(p.name);
-      let mi = parts.findIndex((q, j) => j !== pi && q.paintable !== false && q.name === want);
-      if (mi < 0) mi = pi;
-      const L = locFor(mi);
-      const v = new THREE.Vector3();
-      const n = new THREE.Vector3();
-      const nrm = g.getAttribute('normal');
-      for (let i = 0; i < pos.count; i++) {
-        v.fromBufferAttribute(pos, i);
-        v.z = -v.z;
-        if (nrm) {
-          n.fromBufferAttribute(nrm, i);
-          n.z = -n.z;
-        }
-        const r = L.lookup(v, 0.03, nrm ? n : null);
-        if (r) out.set([r[0], r[1], Math.round(r[2])], i * 3);
-      }
-    }
-    g.setAttribute('msheet', new THREE.BufferAttribute(out, 3));
+    const out = (mirrorFn && mirrorFn(pi)) || mirrorSheetAttr(parts, pi, locators);
+    p.geometry.setAttribute('msheet', new THREE.BufferAttribute(out, 3));
   });
   // Which sheet mirrors which (most common partner), for the UI and the AI.
   for (const sh of sheets) sh.mirror = null;
