@@ -3,6 +3,16 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.3.1
+
+- **Cleaner wrap sheets**: sheets are now split by how much the vinyl actually stretches in any direction
+  (not only by area), the nose top stays one piece across the centreline, bodywork over the centreline is
+  cut symmetrically into a top and two sides along its shoulder lines, and rings (the tub around the
+  cockpit) are cut in two instead of being peeled into scraps. On the demo car the share of the bodywork
+  that stretches more than 10 % fell from 6.8 % to 2.5 % (nose cone 38 % to 7 %, roll hoop 18 % to 1 %,
+  sidepods 23 % to 12 %), with a little more texture detail. Measure with `node tools/wrap-metrics.mjs`.
+  Saved projects keep their own sheets.
+
 ## New in 1.3
 
 - **Team tab (web version, 👥)**: *Who's here* (everyone online and which project they have open; faces
