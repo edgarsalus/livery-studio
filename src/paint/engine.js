@@ -1,0 +1,1646 @@
+// The paint engine: layers stored in one UV atlas, painted from any camera (3D perspective or 2D
+// orthographic views), with decals, symmetry, finishes (gloss/matte/metal), undo and compositing.
+import * as THREE from 'three';
+import { GpuPass, makeTarget, rawMaterial, hexToRgb } from './gpu.js';
+import * as S from './shaders.js';
+
+// cc = clear coat, brushed = directional streaks in roughness, irid/thick = thin-film iridescence.
+export const FINISHES = {
+  gloss: { label: 'Gloss', rough: 0.2, metal: 0.0, cc: 1 },
+  satin: { label: 'Satin', rough: 0.42, metal: 0.0, cc: 0.3 },
+  matte: { label: 'Matte', rough: 0.8, metal: 0.0, cc: 0 },
+  metallic: { label: 'Metallic', rough: 0.32, metal: 0.85, cc: 1 },
+  chrome: { label: 'Chrome', rough: 0.05, metal: 1.0, cc: 0 },
+  brushed: { label: 'Brushed metal', rough: 0.36, metal: 1.0, cc: 0, brushed: 1 },
+  pearl: { label: 'Pearlescent', rough: 0.25, metal: 0.25, cc: 1, irid: 0.65, thick: 0.35 },
+  shift: { label: 'Colour-shift', rough: 0.22, metal: 0.6, cc: 1, irid: 1.0, thick: 0.85 },
+  carbon: { label: 'Clear-coated carbon', rough: 0.3, metal: 0.15, cc: 1 },
+};
+
+export const PATTERNS = [
+  { id: 'gradient', kind: 0, label: 'Gradient' },
+  { id: 'stripes', kind: 1, label: 'Stripes' },
+  { id: 'pinstripe', kind: 8, label: 'Pinstripes' },
+  { id: 'carbon', kind: 2, label: 'Carbon weave' },
+  { id: 'checker', kind: 3, label: 'Checker' },
+  { id: 'hex', kind: 4, label: 'Hexagons' },
+  { id: 'chevron', kind: 6, label: 'Chevrons' },
+  { id: 'triangles', kind: 7, label: 'Triangles' },
+  { id: 'splinter', kind: 9, label: 'Splinter' },
+  { id: 'halftone', kind: 5, label: 'Halftone fade' },
+  { id: 'pixels', kind: 11, label: 'Pixel fade' },
+  { id: 'speed', kind: 10, label: 'Speed lines' },
+];
+
+export const PATTERN_DEFAULTS = {
+  gradient: { colorA: '#e10600', colorB: '#0a2a66', alphaA: 1, alphaB: 1, axis: 0, start: 0.25, end: 0.75 },
+  stripes: { colorA: '#e10600', colorB: '#ffffff', alphaB: 0, scale: 0.12, ratio: 0.5, angle: 0, projection: 1 },
+  pinstripe: { colorA: '#000000', colorB: '#ffd400', alphaA: 0, scale: 0.1, ratio: 0.12, angle: 0, projection: 1 },
+  carbon: { colorA: '#0c0d0f', colorB: '#3b3f46', scale: 0.03, projection: 0, finish: 'carbon' },
+  checker: { colorA: '#111111', colorB: '#ffffff', scale: 0.05, projection: 2 },
+  hex: { colorA: '#1b1d22', colorB: '#e10600', alphaA: 0, scale: 0.04, ratio: 0.4 },
+  chevron: { colorA: '#ffffff', colorB: '#0a2a66', alphaA: 0, scale: 0.15, ratio: 0.5, projection: 1 },
+  triangles: { colorA: '#0a2a66', colorB: '#00a19b', scale: 0.12, projection: 1 },
+  splinter: { colorA: '#111111', colorB: '#ff8700', alphaA: 0, scale: 0.12, projection: 1 },
+  halftone: { colorB: '#111111', scale: 0.025, ratio: 0.5, axis: 0, start: 0.2, end: 0.6, projection: 1 },
+  pixels: { colorB: '#e10600', scale: 0.03, axis: 0, start: 0.2, end: 0.7, projection: 1 },
+  speed: { colorB: '#111111', scale: 0.05, ratio: 0.5, axis: 0, start: 0.0, end: 0.8, projection: 1 },
+};
+
+const BASE_PATTERN = {
+  type: 'stripes', colorA: '#ffffff', colorB: '#000000', alphaA: 1, alphaB: 1, scale: 0.1, angle: 0, ratio: 0.5,
+  projection: 0, axis: 0, start: 0, end: 1, softness: 0, partId: -1, fade: false, offsetX: 0, offsetY: 0,
+};
+
+const MAX_UNDO = 30;
+let layerCounter = 0;
+
+const PROP_LABELS = { visible: 'Show/hide', opacity: 'Opacity', finish: 'Finish', name: 'Rename', clip: 'Clip', locked: 'Lock' };
+function propsLabel(layer, props) {
+  const k = Object.keys(props)[0];
+  if (k === 'visible') return `${props.visible ? 'Show' : 'Hide'} ${layer.name}`;
+  return `${PROP_LABELS[k] || 'Edit'}: ${layer.name}`;
+}
+
+export class PaintEngine {
+  constructor(renderer) {
+    this.renderer = renderer;
+    this.gpu = new GpuPass(renderer);
+    this.size = 2048;
+    this.layers = [];
+    this.activeId = null;
+    this.base = { color: '#d8dce3', finish: 'gloss' };
+    this.mirrorAxis = 2; // symmetry plane Z = 0
+    this.undoStack = [];
+    this.redoStack = [];
+    this.stroke = null;
+    this.cacheDirty = true;
+    this.finalDirty = true;
+    this.listeners = new Set();
+    this.sceneSize = 3;
+    // Cockpit opening (driver's hole): shown in plain base paint. Shared by the final composite and the coverage check.
+    this.cockpit = null;
+    const ck = { ckOn: { value: false }, ckC: { value: new THREE.Vector2() }, ckH: { value: new THREE.Vector2(0.2, 0.2) }, ckRim: { value: 0 } };
+    this.ckUniforms = ck;
+
+    this.mats = {
+      bake: rawMaterial({ vertexShader: S.BAKE_VERT, fragmentShader: S.BAKE_FRAG, uniforms: { mode: { value: 0 }, partId: { value: 0 } }, side: THREE.DoubleSide }),
+      depth: rawMaterial({ vertexShader: S.DEPTH_VERT, fragmentShader: S.DEPTH_FRAG, side: THREE.DoubleSide, depthTest: true, depthWrite: true }),
+      jfaInit: rawMaterial({ fragmentShader: S.JFA_INIT_FRAG, uniforms: { posTex: { value: null } } }),
+      jfaStep: rawMaterial({ fragmentShader: S.JFA_STEP_FRAG, uniforms: { src: { value: null }, stepSize: { value: 1 }, texel: { value: 1 } } }),
+      stamp: rawMaterial({
+        fragmentShader: S.STAMP_FRAG,
+        uniforms: {
+          ...visUniforms(),
+          stamps: { value: Array.from({ length: 64 }, () => new THREE.Vector4()) },
+          stampCount: { value: 0 },
+          hardness: { value: 0.8 },
+          aspect: { value: 1 },
+          partLock: { value: -1 },
+          useShape: { value: false },
+          shapeTex: { value: null },
+        },
+        blending: THREE.CustomBlending,
+        blendEquation: THREE.MaxEquation,
+        blendSrc: THREE.OneFactor,
+        blendDst: THREE.OneFactor,
+      }),
+      fill: rawMaterial({
+        fragmentShader: S.FILL_FRAG,
+        uniforms: { posTex: { value: null }, nrmTex: { value: null }, partId: { value: -1 } },
+        blending: THREE.CustomBlending,
+        blendEquation: THREE.MaxEquation,
+        blendSrc: THREE.OneFactor,
+        blendDst: THREE.OneFactor,
+      }),
+      commit: rawMaterial({
+        fragmentShader: S.COMMIT_FRAG,
+        uniforms: { layerTex: { value: null }, maskTex: { value: null }, color: { value: new THREE.Vector3() }, opacity: { value: 1 }, erase: { value: false } },
+      }),
+      decal: rawMaterial({ fragmentShader: S.DECAL_FRAG, uniforms: { ...visUniforms(), img: { value: null }, readable: { value: true }, flipX: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() }, facingLo: { value: 0.02 } } }),
+      solid: rawMaterial({ fragmentShader: S.SOLID_FRAG, uniforms: { color: { value: new THREE.Vector4() } } }),
+      blend: rawMaterial({
+        fragmentShader: S.BLEND_FRAG,
+        uniforms: { accTex: { value: null }, layerTex: { value: null }, opacity: { value: 1 }, premul: { value: false }, mode: { value: 0 }, finish: { value: new THREE.Vector4() }, posTex: { value: null }, clipTex: { value: null }, useClip: { value: false } },
+      }),
+      final: rawMaterial({
+        fragmentShader: S.FINAL_FRAG,
+        uniforms: {
+          posTex: { value: null },
+          seamTex: { value: null },
+          belowTex: { value: null },
+          aboveTex: { value: null },
+          layerTex: { value: null },
+          maskTex: { value: null },
+          hasLayer: { value: false },
+          layerOpacity: { value: 1 },
+          hasStroke: { value: false },
+          strokeColor: { value: new THREE.Vector3() },
+          strokeOpacity: { value: 1 },
+          strokeErase: { value: false },
+          mode: { value: 0 },
+          finish: { value: new THREE.Vector4() },
+          toLinear: { value: true },
+          clipTex: { value: null },
+          useClip: { value: false },
+          nrmTex: { value: null },
+          ckBase: { value: new THREE.Vector4() },
+          ...ck,
+        },
+      }),
+      cockpitCover: rawMaterial({ fragmentShader: S.COCKPIT_COVER_FRAG, uniforms: { posTex: { value: null }, nrmTex: { value: null }, layerTex: { value: null }, ...ck } }),
+      copy: rawMaterial({ fragmentShader: S.COPY_FRAG, uniforms: { src: { value: null }, flipY: { value: false } } }),
+      pattern: rawMaterial({
+        fragmentShader: S.PATTERN_FRAG,
+        uniforms: {
+          posTex: { value: null }, nrmTex: { value: null }, partId: { value: -1 }, kind: { value: 0 }, projection: { value: 0 },
+          colorA: { value: new THREE.Vector3() }, colorB: { value: new THREE.Vector3() }, alphaA: { value: 1 }, alphaB: { value: 1 },
+          scale: { value: 0.1 }, angle: { value: 0 }, ratio: { value: 0.5 }, gradAxis: { value: 0 }, gradStart: { value: 0 }, gradEnd: { value: 1 },
+          softness: { value: 0 }, boxMin: { value: new THREE.Vector3() }, boxMax: { value: new THREE.Vector3(1, 1, 1) }, offset: { value: new THREE.Vector2() }, fade: { value: false },
+        },
+      }),
+      recolor: rawMaterial({
+        fragmentShader: S.RECOLOR_FRAG,
+        uniforms: { src: { value: null }, fromC: { value: Array.from({ length: 8 }, () => new THREE.Vector3()) }, toC: { value: Array.from({ length: 8 }, () => new THREE.Vector3()) }, count: { value: 0 }, tolerance: { value: 0.18 } },
+      }),
+      sheet: rawMaterial({
+        vertexShader: S.SHEET_VERT, fragmentShader: S.SHEET_FRAG, side: THREE.DoubleSide,
+        uniforms: { img: { value: null }, sheetId: { value: 0 }, vb: { value: new THREE.Vector4(0, 0, 1, 1) }, mirror: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() } },
+      }),
+      sheetView: rawMaterial({ vertexShader: S.SHEETVIEW_VERT, fragmentShader: S.SHEETVIEW_FRAG, side: THREE.DoubleSide, uniforms: { src: { value: null }, sheetId: { value: 0 }, vb: { value: new THREE.Vector4(0, 0, 1, 1) }, mode: { value: 0 } } }),
+      stripe: rawMaterial({
+        fragmentShader: S.STRIPE_FRAG,
+        uniforms: {
+          posTex: { value: null }, nrmTex: { value: null },
+          pts: { value: Array.from({ length: 128 }, () => new THREE.Vector4()) }, nrms: { value: Array.from({ length: 128 }, () => new THREE.Vector4()) },
+          count: { value: 0 }, halfW: { value: 0.02 }, outlineW: { value: 0 }, feather: { value: 0.0005 },
+          color: { value: new THREE.Vector3() }, outline: { value: new THREE.Vector3() }, mirror: { value: false }, capRound: { value: false },
+        },
+      }),
+      transfer: rawMaterial({ vertexShader: S.TRANSFER_VERT, fragmentShader: S.TRANSFER_FRAG, uniforms: { src: { value: null } }, side: THREE.DoubleSide }),
+    };
+
+    this.bakeScene = new THREE.Scene();
+    this.occluderScene = new THREE.Scene();
+    this.viewDepth = makeTarget(16, { type: THREE.FloatType, filter: THREE.NearestFilter, depth: true });
+    this.projDepth = makeTarget(1024, { type: THREE.FloatType, filter: THREE.NearestFilter, depth: true });
+    this.dummyTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+    this.dummyTex.needsUpdate = true;
+    this.carBox = new THREE.Box3(new THREE.Vector3(-1.5, 0, -0.7), new THREE.Vector3(1.5, 1.2, 0.7));
+    this.concepts = [this.makeConcept('Concept A')];
+    this.conceptIndex = 0;
+    this.allocAtlas(this.size);
+  }
+
+  // Anything that changes the final maps also invalidates the cached flat (sRGB) livery.
+  get finalDirty() {
+    return this._finalDirty;
+  }
+  set finalDirty(v) {
+    this._finalDirty = v;
+    if (v) {
+      this.flatDirty = true;
+      if (this.onFinalDirty) this.onFinalDirty();
+    }
+  }
+
+  // ---------- events ----------
+  on(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  emit(what) {
+    for (const fn of this.listeners) fn(what);
+  }
+
+  // ---------- atlas / model ----------
+  allocAtlas(size) {
+    const old = [this.posRT, this.nrmRT, this.seamRT, this.maskRT, this.tmpRT, this.belowC, this.belowO, this.aboveC, this.aboveO, this.chainA, this.chainB, this.outColor, this.outOrm, this.outFx];
+    old.forEach((rt) => rt && rt.dispose());
+    this.size = size;
+    const F = THREE.FloatType;
+    this.posRT = makeTarget(size, { type: F, filter: THREE.NearestFilter });
+    this.nrmRT = makeTarget(size, { type: F, filter: THREE.NearestFilter });
+    this.seamRT = makeTarget(size, { type: F, filter: THREE.NearestFilter });
+    this.maskRT = makeTarget(size);
+    this.tmpRT = makeTarget(size);
+    this.belowC = makeTarget(size);
+    this.belowO = makeTarget(size);
+    this.aboveC = makeTarget(size);
+    this.aboveO = makeTarget(size);
+    this.chainA = makeTarget(size);
+    this.chainB = makeTarget(size);
+    this.outColor = makeTarget(size, { type: THREE.HalfFloatType, mipmaps: true });
+    this.outOrm = makeTarget(size, { mipmaps: true });
+    this.outFx = makeTarget(size, { mipmaps: true });
+    if (this.belowF) [this.belowF, this.aboveF].forEach((rt) => rt.dispose());
+    this.belowF = makeTarget(size);
+    this.aboveF = makeTarget(size);
+    this.outColor.texture.colorSpace = THREE.LinearSRGBColorSpace;
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  /**
+   * Register the car meshes. paintable: meshes with UVs in the atlas. all: every mesh (occluders).
+   * Each paintable mesh needs userData.partIndex.
+   */
+  setModel(paintable, all, sceneSize, box) {
+    this.sceneSize = sceneSize || 3;
+    if (box) this.carBox.copy(box);
+    this.bakeScene.clear();
+    this.occluderScene.clear();
+    for (const m of paintable) {
+      const b = new THREE.Mesh(m.geometry, this.mats.bake);
+      b.frustumCulled = false;
+      b.userData.partIndex = m.userData.partIndex;
+      b.matrixAutoUpdate = false;
+      b.matrix.copy(m.matrixWorld);
+      b.matrixWorld.copy(m.matrixWorld);
+      this.bakeScene.add(b);
+    }
+    for (const m of all) {
+      const o = new THREE.Mesh(m.geometry, this.mats.depth);
+      o.matrixAutoUpdate = false;
+      o.matrix.copy(m.matrixWorld);
+      o.matrixWorld.copy(m.matrixWorld);
+      o.frustumCulled = false;
+      this.occluderScene.add(o);
+    }
+    this.bakeSurface();
+  }
+
+  bakeSurface() {
+    const cam = this.gpu.camera;
+    const r = this.renderer;
+    const bake = this.mats.bake;
+    // Positions.
+    const renderMode = (mode, target) => {
+      const prev = r.getRenderTarget();
+      r.setRenderTarget(target);
+      r.setClearColor(0x000000, 0);
+      r.clear(true, false, false);
+      bake.uniforms.mode.value = mode;
+      for (const m of this.bakeScene.children) {
+        // Draw one part at a time so each gets its own id.
+        bake.uniforms.partId.value = m.userData.partIndex + 1;
+        bake.uniformsNeedUpdate = true;
+        const vis = this.bakeScene.children.map((c) => c.visible);
+        this.bakeScene.children.forEach((c) => (c.visible = c === m));
+        const ac = r.autoClear;
+        r.autoClear = false;
+        r.render(this.bakeScene, cam);
+        r.autoClear = ac;
+        this.bakeScene.children.forEach((c, i) => (c.visible = vis[i]));
+      }
+      r.setRenderTarget(prev);
+    };
+    renderMode(0, this.posRT);
+    renderMode(1, this.nrmRT);
+    // Seam padding via jump flood.
+    this.mats.jfaInit.uniforms.posTex.value = this.posRT.texture;
+    let a = makeTarget(this.size, { type: THREE.FloatType, filter: THREE.NearestFilter });
+    let b = this.seamRT;
+    this.gpu.run(this.mats.jfaInit, a);
+    const jfa = this.mats.jfaStep;
+    jfa.uniforms.texel.value = 1 / this.size;
+    let step = this.size / 2;
+    while (step >= 1) {
+      jfa.uniforms.src.value = a.texture;
+      jfa.uniforms.stepSize.value = step;
+      this.gpu.run(jfa, b);
+      [a, b] = [b, a];
+      step = Math.floor(step / 2);
+    }
+    if (a !== this.seamRT) {
+      this.mats.copy.uniforms.src.value = a.texture;
+      this.mats.copy.uniforms.flipY.value = false;
+      this.gpu.run(this.mats.copy, this.seamRT);
+      a.dispose();
+    } else b.dispose();
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  // ---------- layers ----------
+  get active() {
+    return this.layers.find((l) => l.id === this.activeId) || null;
+  }
+
+  newLayer(props) {
+    const id = `L${Date.now().toString(36)}${(layerCounter++).toString(36)}`;
+    const rt = makeTarget(this.size);
+    this.gpu.clear(rt);
+    const layer = { name: 'Layer', type: 'paint', visible: true, opacity: 1, finish: 'gloss', locked: false, clip: false, ...props };
+    layer.id = props && props.id ? props.id : id;
+    layer.rt = rt;
+    return layer;
+  }
+
+  addLayer(layer, index = null, { select = true, undoable = true } = {}) {
+    let at = index;
+    if (at === null && this.insertAt !== null && this.insertAt !== undefined) at = Math.min(this.insertAt++, this.layers.length);
+    if (at === null) at = this.active ? this.layers.indexOf(this.active) + 1 : this.layers.length;
+    this.layers.splice(at, 0, layer);
+    if (select) this.activeId = layer.id;
+    if (undoable) {
+      this.pushUndo({
+        label: `Add ${layer.name}`,
+        undo: () => this.removeLayer(layer, { undoable: false, dispose: false }),
+        redo: () => this.addLayer(layer, at, { undoable: false }),
+        dispose: () => {},
+      });
+    }
+    this.layersChanged();
+    return layer;
+  }
+
+  addPaintLayer(name) {
+    const n = this.layers.filter((l) => l.type === 'paint').length + 1;
+    return this.addLayer(this.newLayer({ name: name || `Paint ${n}` }));
+  }
+
+  removeLayer(layer, { undoable = true, dispose = false } = {}) {
+    const at = this.layers.indexOf(layer);
+    if (at < 0) return;
+    this.layers.splice(at, 1);
+    if (this.activeId === layer.id) this.activeId = (this.layers[at - 1] || this.layers[at] || {}).id || null;
+    if (undoable) {
+      this.pushUndo({
+        label: `Delete ${layer.name}`,
+        undo: () => this.addLayer(layer, at, { undoable: false }),
+        redo: () => this.removeLayer(layer, { undoable: false }),
+        dispose: () => {},
+      });
+    }
+    if (dispose) layer.rt.dispose();
+    this.layersChanged();
+  }
+
+  duplicateLayer(layer) {
+    const copy = this.newLayer({
+      name: layer.name + ' copy',
+      type: layer.type,
+      opacity: layer.opacity,
+      finish: layer.finish,
+      visible: layer.visible,
+      decal: layer.decal ? { ...layer.decal, center: layer.decal.center.clone(), dir: layer.decal.dir.clone(), up: layer.decal.up.clone() } : undefined,
+      image: layer.image,
+      imageTex: layer.imageTex,
+      text: layer.text ? { ...layer.text } : undefined,
+      pattern: layer.pattern ? { ...layer.pattern } : undefined,
+      stripe: layer.stripe ? JSON.parse(JSON.stringify(layer.stripe)) : undefined,
+      clip: layer.clip,
+    });
+    this.copyInto(layer.rt.texture, copy.rt);
+    this.addLayer(copy, this.layers.indexOf(layer) + 1);
+    return copy;
+  }
+
+  moveLayer(layer, delta) {
+    const i = this.layers.indexOf(layer);
+    const j = THREE.MathUtils.clamp(i + delta, 0, this.layers.length - 1);
+    if (i === j) return;
+    const doMove = (from, to) => {
+      this.layers.splice(from, 1);
+      this.layers.splice(to, 0, layer);
+      this.layersChanged();
+    };
+    doMove(i, j);
+    this.pushUndo({ label: `Move ${layer.name}`, undo: () => doMove(j, i), redo: () => doMove(i, j), dispose: () => {} });
+  }
+
+  /** Change layer properties with undo (props: visible, opacity, finish, name, ...). */
+  setLayerProps(layer, props, { undoable = true, mergeKey = null } = {}) {
+    const before = {};
+    for (const k of Object.keys(props)) before[k] = layer[k];
+    Object.assign(layer, props);
+    if (undoable) {
+      const top = this.undoStack[this.undoStack.length - 1];
+      if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) {
+        top.after = { ...props };
+      } else {
+        const entry = {
+          label: propsLabel(layer, props),
+          mergeKey,
+          layer,
+          after: { ...props },
+          undo: () => {
+            Object.assign(layer, before);
+            this.layersChanged();
+          },
+          redo: () => {
+            Object.assign(layer, entry.after);
+            this.layersChanged();
+          },
+          dispose: () => {},
+        };
+        this.pushUndo(entry);
+      }
+    }
+    this.layersChanged();
+  }
+
+  setBase(props, { mergeKey = null, undoable = true } = {}) {
+    const base = this.base;
+    const before = {};
+    for (const k of Object.keys(props)) before[k] = base[k];
+    Object.assign(base, props);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (!undoable) {
+      /* nothing */
+    } else if (mergeKey && top && top.mergeKey === mergeKey) top.after = { ...props };
+    else {
+      const entry = {
+        label: props.finish ? 'Base finish' : 'Base colour',
+        mergeKey,
+        after: { ...props },
+        undo: () => { Object.assign(base, before); this.layersChanged(); this.emit('base'); },
+        redo: () => { Object.assign(base, entry.after); this.layersChanged(); this.emit('base'); },
+        dispose: () => {},
+      };
+      this.pushUndo(entry);
+    }
+    this.layersChanged();
+  }
+
+  selectLayer(id) {
+    this.activeId = id;
+    this.cacheDirty = true;
+    this.finalDirty = true;
+    this.emit('layers');
+  }
+
+  layersChanged() {
+    this.cacheDirty = true;
+    this.finalDirty = true;
+    this.emit('layers');
+  }
+
+  copyInto(srcTex, target, flipY = false) {
+    this.mats.copy.uniforms.src.value = srcTex;
+    this.mats.copy.uniforms.flipY.value = flipY;
+    this.gpu.run(this.mats.copy, target);
+  }
+
+  snapshot(layer) {
+    const rt = makeTarget(this.size);
+    this.copyInto(layer.rt.texture, rt);
+    return rt;
+  }
+
+  /** Undo entry that swaps a layer's raster with a snapshot (swap is its own inverse). */
+  pushRasterUndo(layer, snap, extra = null) {
+    const swap = () => {
+      const cur = layer.rt;
+      layer.rt = snap;
+      snap = cur;
+      if (extra) extra.swap();
+      this.layersChanged();
+    };
+    this.pushUndo({ label: this.rasterLabel || `Paint ${layer.name}`, undo: swap, redo: swap, dispose: () => snap.dispose() });
+    this.rasterLabel = null;
+  }
+
+  // ---------- undo ----------
+  /** Collect every undoable change until endGroup() into one history step. */
+  beginGroup(label) {
+    this.group = { label, entries: [] };
+  }
+  endGroup() {
+    const g = this.group;
+    this.group = null;
+    if (!g || !g.entries.length) return;
+    const list = g.entries;
+    this.pushUndo({
+      label: g.label,
+      undo: () => { for (let i = list.length - 1; i >= 0; i--) list[i].undo(); },
+      redo: () => { for (const e of list) e.redo(); },
+      dispose: () => list.forEach((e) => e.dispose()),
+    });
+  }
+
+  pushUndo(entry) {
+    if (this.group) {
+      this.group.entries.push(entry);
+      this.dirtyProject = true;
+      return;
+    }
+    entry.label = entry.label || 'Edit';
+    entry.time = Date.now();
+    this.undoStack.push(entry);
+    // Raster snapshots are big (64 MB each at 4096 px), so keep fewer steps at high resolution.
+    const max = this.size >= 4096 ? 12 : MAX_UNDO;
+    while (this.undoStack.length > max) this.undoStack.shift().dispose();
+    for (const e of this.redoStack) e.dispose();
+    this.redoStack = [];
+    this.dirtyProject = true;
+    this.emit('history');
+  }
+  undo() {
+    const e = this.undoStack.pop();
+    if (!e) return;
+    e.undo();
+    this.redoStack.push(e);
+    this.dirtyProject = true;
+    this.emit('history');
+  }
+  redo() {
+    const e = this.redoStack.pop();
+    if (!e) return;
+    e.redo();
+    this.undoStack.push(e);
+    this.dirtyProject = true;
+    this.emit('history');
+  }
+  /** Jump to a history position: n = number of steps applied (0 = oldest state kept). */
+  jumpHistory(n) {
+    this.cancelStroke();
+    while (this.undoStack.length > n && this.undoStack.length) {
+      const e = this.undoStack.pop();
+      e.undo();
+      this.redoStack.push(e);
+    }
+    while (this.undoStack.length < n && this.redoStack.length) {
+      const e = this.redoStack.pop();
+      e.redo();
+      this.undoStack.push(e);
+    }
+    this.dirtyProject = true;
+    this.emit('history');
+  }
+
+  /** Drop the current concept's undo history (after building it from a plan). */
+  clearConceptHistory() {
+    for (const e of [...this.undoStack, ...this.redoStack]) e.dispose();
+    this.undoStack.length = 0;
+    this.redoStack.length = 0;
+    this.emit('history');
+  }
+
+  /** Drop undo history (all concepts: used when the texture layout changes). */
+  clearHistory() {
+    this.stashConcept();
+    for (const c of this.concepts) {
+      for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
+      c.undoStack = [];
+      c.redoStack = [];
+    }
+    this.undoStack = this.concept.undoStack;
+    this.redoStack = this.concept.redoStack;
+    this.emit('history');
+  }
+
+  // ---------- visibility / projection ----------
+  renderDepth(camera, target, width, height) {
+    if (target.width !== width || target.height !== height) target.setSize(width, height);
+    camera.updateMatrixWorld();
+    this.gpu.renderScene(this.occluderScene, camera, target, 0x000000, 0);
+    // Cleared to 0 depth means "nothing there": shader treats sd + tol, so use a huge clear value instead.
+  }
+
+  setVisUniforms(mat, camera, depthTex, mirror, { own = false, parts = null } = {}) {
+    const u = mat.uniforms;
+    camera.updateMatrixWorld();
+    const vp = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    u.viewProj.value.copy(vp);
+    u.viewMat.value.copy(camera.matrixWorldInverse);
+    u.camPos.value.setFromMatrixPosition(camera.matrixWorld);
+    camera.getWorldDirection(u.camDir.value);
+    u.isOrtho.value = !!camera.isOrthographicCamera;
+    u.depthTex.value = depthTex;
+    u.posTex.value = this.posRT.texture;
+    u.nrmTex.value = this.nrmRT.texture;
+    u.mirror.value = !!mirror;
+    u.mirrorAxis.value = this.mirrorAxis;
+    u.depthTol.value = this.sceneSize * 0.0025;
+    u.ownMode.value = !!own;
+    u.ownSoft.value = typeof own === 'number' ? own : 0;
+    const bits = [0, 0, 0, 0, 0, 0, 0, 0];
+    if (Array.isArray(parts)) for (const i of parts) if (i >= 0 && i < 256) bits[i >> 5] |= 1 << (i & 31);
+    u.usePartSet.value = Array.isArray(parts);
+    u.partBits.value = bits;
+    u.partDirs.value = this.partDirs || u.partDirs.value;
+  }
+
+  // ---------- brush strokes ----------
+  /**
+   * Start a stroke. camera: the view camera; width/height: viewport pixels.
+   * opts: { color, opacity, hardness, erase, mirror }
+   */
+  beginStroke(camera, width, height, opts) {
+    const layer = this.active;
+    if (!layer || layer.type !== 'paint' || layer.locked || !layer.visible) return false;
+    const w = Math.min(width, 2048);
+    const h = Math.round((height * w) / width);
+    this.renderDepthFar(camera, this.viewDepth, w, h);
+    this.gpu.clear(this.maskRT);
+    const st = this.mats.stamp;
+    this.setVisUniforms(st, camera, this.viewDepth.texture, opts.mirror);
+    st.uniforms.hardness.value = opts.hardness;
+    st.uniforms.aspect.value = width / height;
+    st.uniforms.partLock.value = opts.partLock >= 0 ? opts.partLock + 1 : -1;
+    st.uniforms.useShape.value = false;
+    this.stroke = { layer, camera, opts, queue: [], color: hexToRgb(opts.color), heightPx: height };
+    this.finalDirty = true;
+    return true;
+  }
+
+  /** Depth map where empty pixels hold a very large depth. */
+  renderDepthFar(camera, target, w, h) {
+    if (target.width !== w || target.height !== h) target.setSize(w, h);
+    camera.updateMatrixWorld();
+    const r = this.renderer;
+    const prev = r.getRenderTarget();
+    const ac = r.autoClear;
+    const cc = r.getClearColor(new THREE.Color());
+    const ca = r.getClearAlpha();
+    r.autoClear = false;
+    r.setRenderTarget(target);
+    r.setClearColor(new THREE.Color(1e9, 0, 0), 1);
+    r.clear(true, true, false);
+    r.render(this.occluderScene, camera);
+    r.setRenderTarget(prev);
+    r.autoClear = ac;
+    r.setClearColor(cc, ca);
+  }
+
+  /** Add a stamp at NDC position with radius in pixels and strength 0..1. */
+  addStamp(ndcX, ndcY, radiusPx, strength = 1) {
+    if (!this.stroke) return;
+    const r = radiusPx / (this.stroke.heightPx / 2);
+    this.stroke.queue.push(new THREE.Vector4(ndcX, ndcY, r, strength));
+  }
+
+  flushStamps() {
+    const s = this.stroke;
+    if (!s || !s.queue.length) return;
+    const st = this.mats.stamp;
+    while (s.queue.length) {
+      const batch = s.queue.splice(0, 64);
+      batch.forEach((v, i) => st.uniforms.stamps.value[i].copy(v));
+      st.uniforms.stampCount.value = batch.length;
+      this.gpu.run(st, this.maskRT);
+    }
+    this.finalDirty = true;
+  }
+
+  endStroke() {
+    const s = this.stroke;
+    if (!s) return;
+    this.flushStamps();
+    this.rasterLabel = s.opts.erase ? 'Erase' : 'Brush stroke';
+    this.commitMask(s.layer, s.color, s.opts.opacity, s.opts.erase);
+    this.stroke = null;
+  }
+
+  cancelStroke() {
+    this.stroke = null;
+    this.finalDirty = true;
+  }
+
+  commitMask(layer, color, opacity, erase) {
+    const snap = this.snapshot(layer);
+    const c = this.mats.commit;
+    c.uniforms.layerTex.value = layer.rt.texture;
+    c.uniforms.maskTex.value = this.maskRT.texture;
+    c.uniforms.color.value.copy(color);
+    c.uniforms.opacity.value = opacity;
+    c.uniforms.erase.value = !!erase;
+    this.gpu.run(c, this.tmpRT);
+    const old = layer.rt;
+    layer.rt = this.tmpRT;
+    this.tmpRT = old;
+    this.pushRasterUndo(layer, snap);
+    this.layersChanged();
+  }
+
+  /** Fill a whole part (partIndex) or every part (-1) of the active paint layer. */
+  fillPart(partIndex, opts) {
+    const layer = this.active;
+    if (!layer || layer.type !== 'paint' || layer.locked) return false;
+    const f = this.mats.fill;
+    f.uniforms.posTex.value = this.posRT.texture;
+    f.uniforms.nrmTex.value = this.nrmRT.texture;
+    f.uniforms.partId.value = partIndex < 0 ? -1 : partIndex + 1;
+    this.gpu.run(f, this.maskRT, { clear: true });
+    this.rasterLabel = opts.erase ? 'Clear layer' : partIndex < 0 ? 'Fill car' : 'Fill part';
+    this.commitMask(layer, hexToRgb(opts.color), opts.opacity, !!opts.erase);
+    return true;
+  }
+
+  // ---------- decals ----------
+  /** Orthographic projector camera for decal params. */
+  decalCamera(d) {
+    const dir = d.dir.clone().normalize();
+    const zc = dir.clone().negate();
+    let up = d.up.clone();
+    if (Math.abs(up.dot(dir)) > 0.98) up = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const xc = new THREE.Vector3().crossVectors(up, zc).normalize();
+    const yc = new THREE.Vector3().crossVectors(zc, xc).normalize();
+    const rot = THREE.MathUtils.degToRad(d.rotation || 0);
+    const x2 = xc.clone().multiplyScalar(Math.cos(rot)).addScaledVector(yc, Math.sin(rot));
+    const y2 = yc.clone().multiplyScalar(Math.cos(rot)).addScaledVector(xc, -Math.sin(rot));
+    const w = d.width;
+    const h = d.width * d.aspect;
+    const cam = new THREE.OrthographicCamera(-w / 2, w / 2, h / 2, -h / 2, 0, d.depth);
+    const pos = d.center.clone().addScaledVector(dir, -d.depth / 2);
+    cam.matrixAutoUpdate = false;
+    cam.matrix.makeBasis(x2, y2, zc).setPosition(pos);
+    cam.updateMatrixWorld(true);
+    cam.updateProjectionMatrix();
+    return cam;
+  }
+
+  /** The wrap sheet a sheet decal sits on (looked up by name, so it survives a re-layout). */
+  sheetOf(decal) {
+    const list = this.sheets || [];
+    return list.find((s) => s.name === decal.sheet.name) || list[decal.sheet.id] || null;
+  }
+
+  renderSheetDecal(layer) {
+    const d = layer.decal;
+    const sh = this.sheetOf(d);
+    if (!sh) {
+      this.gpu.clear(layer.rt);
+      return;
+    }
+    const m = this.mats.sheet;
+    const u = m.uniforms;
+    const vb = d.sheet.vb || [0, 0, sh.w, sh.h];
+    u.img.value = layer.imageTex;
+    u.sheetId.value = sh.id + 1;
+    u.vb.value.set(vb[0], vb[1], vb[2], vb[3]);
+    u.mirror.value = !!d.mirror;
+    const rc = d.recolor;
+    const scheme = (this.concepts.find((c) => c.layers.includes(layer)) || this.concept || {}).scheme || ['#ffffff', '#000000'];
+    if (rc && rc.on) {
+      const slotA = rc.mode === 'auto' ? rc.autoSlot ?? 0 : rc.slotA ?? 0;
+      u.recolorMode.value = rc.mode === 'two' ? 2 : 1;
+      u.colA.value.copy(hexToRgb(scheme[slotA] || '#ffffff'));
+      u.colB.value.copy(hexToRgb(scheme[rc.slotB ?? 1] || '#ffffff'));
+    } else u.recolorMode.value = 0;
+    this.bakeScene.overrideMaterial = m;
+    this.gpu.renderScene(this.bakeScene, this.gpu.camera, layer.rt, 0x000000, 0);
+    this.bakeScene.overrideMaterial = null;
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  /** Create a layer whose artwork is drawn flat on one wrap sheet (vb = [x, y, w, h] in sheet mm). */
+  addSheetLayer({ name, sheet, vb, image, imageTex, kind = 'sheet', mirror = false }) {
+    const layer = this.newLayer({
+      name,
+      type: 'decal',
+      kind,
+      image,
+      imageTex,
+      decal: {
+        sheet: { name: sheet.name, id: sheet.id, vb: vb || [0, 0, sheet.w, sheet.h] },
+        center: new THREE.Vector3(), dir: new THREE.Vector3(0, 0, -1), up: new THREE.Vector3(0, 1, 0),
+        width: 0.1, aspect: 1, rotation: 0, depth: 0.1, mirror, readable: false, flipX: false,
+        recolor: { on: false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 },
+      },
+    });
+    this.renderSheetDecal(layer);
+    this.addLayer(layer);
+    return layer;
+  }
+
+  /**
+   * The finished livery drawn flat on one sheet: RGBA8 pixels (row 0 = top), alpha 0 off the sheet.
+   * vb = [x, y, w, h] sheet mm shown; w/h = pixel size.
+   */
+  /** The finished livery in sRGB (for flat sheet views), cached until something changes. */
+  flatColor() {
+    if (this.cacheDirty) this.rebuildCaches();
+    if (this.flatRT && this.flatRT.width === this.size && !this.flatDirty) return this.flatRT;
+    if (!this.flatRT || this.flatRT.width !== this.size) {
+      if (this.flatRT) this.flatRT.dispose();
+      this.flatRT = makeTarget(this.size);
+      this.flatOrm = makeTarget(this.size);
+    }
+    this.runFinal(this.flatRT, this.flatOrm, false);
+    this.flatDirty = false;
+    return this.flatRT;
+  }
+
+  renderSheetPixels(sheet, vb, w, h, { mode = 0 } = {}) {
+    const c = mode === 0 ? this.flatColor() : null;
+    const o = null;
+    const rt = makeTarget(w, { height: h });
+    const m = this.mats.sheetView;
+    m.uniforms.src.value = c ? c.texture : this.dummyTex;
+    m.uniforms.sheetId.value = sheet.id + 1;
+    m.uniforms.vb.value.set(vb[0], vb[1], vb[2], vb[3]);
+    m.uniforms.mode.value = mode;
+    this.bakeScene.overrideMaterial = m;
+    this.gpu.renderScene(this.bakeScene, this.gpu.camera, rt, 0x000000, 0);
+    this.bakeScene.overrideMaterial = null;
+    const px = new Uint8Array(w * h * 4);
+    this.renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
+    rt.dispose();
+    void o;
+    // GL rows start at the bottom: flip so row 0 is the top of the sheet.
+    const out = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) out.set(px.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+    return out;
+  }
+
+  renderDecal(layer) {
+    if (!layer.decal || !layer.imageTex) return;
+    if (layer.decal.sheet) {
+      this.renderSheetDecal(layer);
+      return;
+    }
+    const cam = this.decalCamera(layer.decal);
+    const aspect = layer.decal.aspect;
+    const res = 1024;
+    this.renderDepthFar(cam, this.projDepth, aspect > 1 ? Math.round(res / aspect) : res, aspect > 1 ? res : Math.round(res * aspect));
+    const m = this.mats.decal;
+    this.setVisUniforms(m, cam, this.projDepth.texture, layer.decal.mirror, { own: typeof layer.decal.own === 'number' ? layer.decal.own : !!layer.decal.own, parts: layer.decal.parts || null });
+    m.uniforms.depthTol.value = this.sceneSize * 0.004;
+    m.uniforms.facingLo.value = layer.decal.minFacing ?? 0.02;
+    m.uniforms.img.value = layer.imageTex;
+    m.uniforms.readable.value = layer.decal.readable !== false;
+    m.uniforms.flipX.value = !!layer.decal.flipX;
+    const rc = layer.decal.recolor;
+    const scheme = (this.concepts.find((c) => c.layers.includes(layer)) || this.concept || {}).scheme || ['#ffffff', '#000000'];
+    if (rc && rc.on) {
+      const slotA = rc.mode === 'auto' ? rc.autoSlot ?? 0 : rc.slotA ?? 0;
+      m.uniforms.recolorMode.value = rc.mode === 'two' ? 2 : 1;
+      m.uniforms.colA.value.copy(hexToRgb(scheme[slotA] || '#ffffff'));
+      m.uniforms.colB.value.copy(hexToRgb(scheme[rc.slotB ?? 1] || '#ffffff'));
+    } else m.uniforms.recolorMode.value = 0;
+    this.gpu.run(m, layer.rt, { clear: true });
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  /** Create a decal layer from an image texture at a surface point. */
+  addDecalLayer({ name, image, imageTex, center, dir, up, width, kind = 'image', text = null, recolor = null }) {
+    const aspect = imageTex.image.height / imageTex.image.width;
+    const layer = this.newLayer({
+      name,
+      type: 'decal',
+      kind,
+      image,
+      imageTex,
+      text,
+      decal: { center: center.clone(), dir: dir.clone(), up: up.clone(), width, aspect, rotation: 0, depth: Math.max(width, width * aspect) * 1.2, mirror: false, readable: true, flipX: false, recolor: recolor || { on: false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 } },
+    });
+    this.renderDecal(layer);
+    this.addLayer(layer);
+    return layer;
+  }
+
+  /** Update decal params; pushes an undo entry unless merging into the same drag. */
+  updateDecal(layer, props, { mergeKey = null } = {}) {
+    const before = cloneDecal(layer.decal);
+    Object.assign(layer.decal, props);
+    this.renderDecal(layer);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) {
+      top.after = cloneDecal(layer.decal);
+    } else {
+      const entry = {
+        label: props.center ? `Move ${layer.name}` : `Edit ${layer.name}`,
+        mergeKey,
+        layer,
+        after: cloneDecal(layer.decal),
+        undo: () => {
+          layer.decal = cloneDecal(before);
+          this.renderDecal(layer);
+          this.layersChanged();
+        },
+        redo: () => {
+          layer.decal = cloneDecal(entry.after);
+          this.renderDecal(layer);
+          this.layersChanged();
+        },
+        dispose: () => {},
+      };
+      this.pushUndo(entry);
+    }
+    this.layersChanged();
+  }
+
+  /** Replace a decal's image (e.g. edited text). */
+  setDecalImage(layer, image, imageTex, { keepAspect = false, ...extra } = {}) {
+    const prev = { image: layer.image, imageTex: layer.imageTex, aspect: layer.decal.aspect, text: layer.text };
+    layer.image = image;
+    layer.imageTex = imageTex;
+    Object.assign(layer, extra);
+    if (!keepAspect && !layer.decal.sheet) layer.decal.aspect = imageTex.image.height / imageTex.image.width;
+    this.renderDecal(layer);
+    const next = { image, imageTex, aspect: layer.decal.aspect, text: layer.text };
+    const apply = (s) => {
+      layer.image = s.image;
+      layer.imageTex = s.imageTex;
+      layer.text = s.text;
+      layer.decal.aspect = s.aspect;
+      this.renderDecal(layer);
+      this.layersChanged();
+    };
+    this.pushUndo({ label: `Edit ${layer.name}`, undo: () => apply(prev), redo: () => apply(next), dispose: () => {} });
+    this.layersChanged();
+  }
+
+  /** Livery colour under a decal (layers below it, sampled at a few points of the decal). Returns [r,g,b] 0-1 or null. */
+  colourUnder(layer) {
+    const d = layer.decal;
+    if (!d) return null;
+    const right = new THREE.Vector3().crossVectors(d.dir, d.up).normalize();
+    const up = new THREE.Vector3().crossVectors(right, d.dir).normalize();
+    const rot = THREE.MathUtils.degToRad(d.rotation || 0);
+    const ax = right.clone().multiplyScalar(Math.cos(rot)).addScaledVector(up, Math.sin(rot));
+    const ay = up.clone().multiplyScalar(Math.cos(rot)).addScaledVector(right, -Math.sin(rot));
+    const ray = new THREE.Raycaster();
+    const meshes = this.bakeScene.children;
+    const offs = [[0, 0], [-0.3, 0], [0.3, 0], [0, -0.3], [0, 0.3]];
+    const wasVisible = layer.visible;
+    layer.visible = false;
+    this.cacheDirty = true;
+    const sum = [0, 0, 0];
+    let n = 0;
+    for (const [ox, oy] of offs) {
+      const o = d.center.clone().addScaledVector(ax, ox * d.width).addScaledVector(ay, oy * d.width * d.aspect).addScaledVector(d.dir, -d.depth / 2);
+      ray.set(o, d.dir.clone().normalize());
+      ray.far = d.depth;
+      const hit = ray.intersectObjects(meshes, false)[0];
+      if (!hit || !hit.uv) continue;
+      const px = this.sampleColor(hit.uv);
+      sum[0] += px[0] / 255; sum[1] += px[1] / 255; sum[2] += px[2] / 255;
+      n++;
+    }
+    layer.visible = wasVisible;
+    this.cacheDirty = true;
+    this.finalDirty = true;
+    return n ? sum.map((v) => v / n) : null;
+  }
+
+  /** Pick the scheme colour with the best contrast against what's under a smart decal and re-render it. */
+  autoRecolor(layer) {
+    const rc = layer.decal && layer.decal.recolor;
+    if (!rc || !rc.on || rc.mode !== 'auto') return;
+    const under = this.colourUnder(layer) || hexToRgb(this.base.color).toArray();
+    const scheme = this.concept.scheme;
+    let best = 0;
+    let bestC = -1;
+    scheme.forEach((hex, i) => {
+      const c = contrast(hexToRgb(hex).toArray(), under);
+      if (c > bestC) { bestC = c; best = i; }
+    });
+    if (rc.autoSlot !== best) {
+      layer.decal.recolor = { ...rc, autoSlot: best };
+      this.renderDecal(layer);
+      this.layersChanged();
+    }
+  }
+
+  /** Re-pick auto colours for every smart decal in the current concept. */
+  autoRecolorAll() {
+    for (const L of this.layers) if (L.type === 'decal') this.autoRecolor(L);
+  }
+
+  /** Turn a decal into a normal paint layer (so it can be painted over / erased). */
+  rasterizeLayer(layer) {
+    if (layer.type !== 'decal' && layer.type !== 'pattern' && layer.type !== 'stripe') return;
+    const prev = { type: layer.type, decal: layer.decal, kind: layer.kind, pattern: layer.pattern, stripe: layer.stripe };
+    const apply = (s) => {
+      Object.assign(layer, s);
+      this.layersChanged();
+    };
+    const next = { type: 'paint', decal: null, kind: undefined, pattern: null, stripe: null };
+    apply(next);
+    this.pushUndo({ label: `Convert ${layer.name} to paint`, undo: () => apply(prev), redo: () => apply(next), dispose: () => {} });
+  }
+
+  // ---------- shapes (lasso fill, templates) ----------
+  /**
+   * Fill a screen-space shape. shapeCanvas: canvas (any size) drawn in white where to paint, matching the
+   * camera's viewport (top row = top of screen). opts: { color, opacity, mirror, partLock, layer }
+   */
+  fillShape(shapeCanvas, camera, width, height, opts) {
+    const layer = opts.layer || this.active;
+    if (!layer || layer.type !== 'paint' || layer.locked) return false;
+    const tex = new THREE.CanvasTexture(shapeCanvas);
+    tex.flipY = true;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    const w = Math.min(width, 2048);
+    const h = Math.round((height * w) / width);
+    this.renderDepthFar(camera, this.viewDepth, w, h);
+    this.gpu.clear(this.maskRT);
+    const st = this.mats.stamp;
+    this.setVisUniforms(st, camera, this.viewDepth.texture, opts.mirror, { own: typeof opts.own === 'number' ? opts.own : !!opts.own, parts: opts.parts || null });
+    st.uniforms.partLock.value = opts.partLock >= 0 ? opts.partLock + 1 : -1;
+    st.uniforms.useShape.value = true;
+    st.uniforms.shapeTex.value = tex;
+    st.uniforms.stampCount.value = 0;
+    this.gpu.run(st, this.maskRT);
+    st.uniforms.useShape.value = false;
+    tex.dispose();
+    this.rasterLabel = opts.label || (opts.erase ? 'Lasso erase' : 'Lasso fill');
+    this.commitMask(layer, hexToRgb(opts.color), opts.opacity ?? 1, !!opts.erase);
+    return true;
+  }
+
+  // ---------- pattern layers ----------
+  addPatternLayer(type, overrides = {}) {
+    const def = PATTERNS.find((p) => p.id === type) || PATTERNS[0];
+    const d = PATTERN_DEFAULTS[def.id] || {};
+    const { finish, ...rest } = d;
+    const layer = this.newLayer({ name: def.label, type: 'pattern', finish: finish || 'gloss', pattern: { ...BASE_PATTERN, ...rest, ...overrides, type: def.id } });
+    this.renderPattern(layer);
+    this.addLayer(layer);
+    return layer;
+  }
+
+  renderPattern(layer) {
+    const P = layer.pattern;
+    if (!P) return;
+    const def = PATTERNS.find((p) => p.id === P.type) || PATTERNS[0];
+    const u = this.mats.pattern.uniforms;
+    u.posTex.value = this.posRT.texture;
+    u.nrmTex.value = this.nrmRT.texture;
+    u.partId.value = P.partId >= 0 ? P.partId + 1 : -1;
+    u.kind.value = def.kind;
+    u.projection.value = P.projection;
+    u.colorA.value.copy(hexToRgb(P.colorA));
+    u.colorB.value.copy(hexToRgb(P.colorB));
+    u.alphaA.value = P.alphaA;
+    u.alphaB.value = P.alphaB;
+    u.scale.value = P.scale;
+    u.angle.value = THREE.MathUtils.degToRad(P.angle);
+    u.ratio.value = P.ratio;
+    u.gradAxis.value = P.axis;
+    u.gradStart.value = P.start;
+    u.gradEnd.value = P.end;
+    u.softness.value = P.softness;
+    u.fade.value = !!P.fade;
+    u.offset.value.set(P.offsetX || 0, P.offsetY || 0);
+    u.boxMin.value.copy(this.carBox.min);
+    u.boxMax.value.copy(this.carBox.max);
+    this.gpu.run(this.mats.pattern, layer.rt, { clear: true });
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  updatePattern(layer, props, { mergeKey = null } = {}) {
+    const before = { ...layer.pattern };
+    Object.assign(layer.pattern, props);
+    this.renderPattern(layer);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) top.after = { ...layer.pattern };
+    else {
+      const entry = {
+        label: `Edit ${layer.name}`,
+        mergeKey,
+        layer,
+        after: { ...layer.pattern },
+        undo: () => {
+          layer.pattern = { ...before };
+          this.renderPattern(layer);
+          this.layersChanged();
+        },
+        redo: () => {
+          layer.pattern = { ...entry.after };
+          this.renderPattern(layer);
+          this.layersChanged();
+        },
+        dispose: () => {},
+      };
+      this.pushUndo(entry);
+    }
+    this.layersChanged();
+  }
+
+  // ---------- surface stripes ----------
+  /** stripe: { pts: [[x,y,z]...], nrms: [[x,y,z]...], width (mm), color, outlineWidth (mm), outline, feather (mm), mirror, round } */
+  addStripeLayer(stripe, name = 'Stripe') {
+    const layer = this.newLayer({ name, type: 'stripe', stripe: { width: 60, color: '#e10600', outlineWidth: 0, outline: '#ffffff', feather: 0.6, mirror: true, round: false, ...stripe } });
+    this.renderStripe(layer);
+    this.addLayer(layer);
+    return layer;
+  }
+
+  renderStripe(layer) {
+    const St = layer.stripe;
+    if (!St) return;
+    const u = this.mats.stripe.uniforms;
+    const pts = St.pts || [];
+    const n = Math.min(pts.length, 128);
+    for (let i = 0; i < 128; i++) {
+      const p = pts[Math.min(i, n - 1)] || [0, 0, 0];
+      const q = (St.nrms || [])[Math.min(i, n - 1)] || [0, 1, 0];
+      u.pts.value[i].set(p[0], p[1], p[2], 0);
+      u.nrms.value[i].set(q[0], q[1], q[2], 0);
+    }
+    u.count.value = n;
+    u.posTex.value = this.posRT.texture;
+    u.nrmTex.value = this.nrmRT.texture;
+    u.halfW.value = (St.width || 0) / 2000;
+    u.outlineW.value = (St.outlineWidth || 0) / 1000;
+    u.feather.value = (St.feather ?? 0.6) / 1000;
+    u.color.value.copy(hexToRgb(St.color || '#ffffff'));
+    u.outline.value.copy(hexToRgb(St.outline || '#000000'));
+    u.mirror.value = !!St.mirror;
+    u.capRound.value = !!St.round;
+    this.gpu.run(this.mats.stripe, layer.rt, { clear: true });
+    this.cacheDirty = true;
+    this.finalDirty = true;
+  }
+
+  updateStripe(layer, props, { mergeKey = null } = {}) {
+    const clone = (x) => ({ ...x, pts: x.pts ? x.pts.map((p) => [...p]) : [], nrms: x.nrms ? x.nrms.map((p) => [...p]) : [] });
+    const before = clone(layer.stripe);
+    Object.assign(layer.stripe, props);
+    this.renderStripe(layer);
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) top.after = clone(layer.stripe);
+    else {
+      const entry = {
+        label: `Edit ${layer.name}`,
+        mergeKey,
+        layer,
+        after: clone(layer.stripe),
+        undo: () => {
+          layer.stripe = clone(before);
+          this.renderStripe(layer);
+          this.layersChanged();
+        },
+        redo: () => {
+          layer.stripe = clone(entry.after);
+          this.renderStripe(layer);
+          this.layersChanged();
+        },
+        dispose: () => {},
+      };
+      this.pushUndo(entry);
+    }
+    this.layersChanged();
+  }
+
+  /** Re-render all procedural layers (after the model or atlas changed). */
+  rerenderProcedural() {
+    for (const c of this.concepts) {
+      const layers = c === this.concepts[this.conceptIndex] ? this.layers : c.layers;
+      for (const L of layers) {
+        if (L.type === 'decal') this.renderDecal(L);
+        if (L.type === 'pattern') this.renderPattern(L);
+        if (L.type === 'stripe') this.renderStripe(L);
+      }
+    }
+  }
+
+  // ---------- colour schemes ----------
+  /** Map scheme colours from -> to on every layer and the base. Undoable as one step. */
+  recolor(from, to, tolerance = 0.18) {
+    const n = Math.min(from.length, to.length, 8);
+    const u = this.mats.recolor.uniforms;
+    for (let i = 0; i < n; i++) {
+      u.fromC.value[i].copy(hexToRgb(from[i]));
+      u.toC.value[i].copy(hexToRgb(to[i]));
+    }
+    u.count.value = n;
+    u.tolerance.value = tolerance;
+    const mapHex = (hex) => {
+      const i = from.findIndex((f) => f.toLowerCase() === String(hex).toLowerCase());
+      return i >= 0 && i < n ? to[i] : hex;
+    };
+    const undoOps = [];
+    for (const L of this.layers) {
+      if (L.type === 'paint') {
+        const snap = this.snapshot(L);
+        u.src.value = L.rt.texture;
+        this.gpu.run(this.mats.recolor, this.tmpRT);
+        const old = L.rt;
+        L.rt = this.tmpRT;
+        this.tmpRT = old;
+        let s2 = snap;
+        undoOps.push({ swap: () => { const cur = L.rt; L.rt = s2; s2 = cur; }, dispose: () => s2.dispose() });
+      } else if (L.type === 'stripe') {
+        const before = { ...L.stripe };
+        L.stripe.color = mapHex(L.stripe.color);
+        L.stripe.outline = mapHex(L.stripe.outline);
+        const after = { ...L.stripe };
+        this.renderStripe(L);
+        let state = 'after';
+        undoOps.push({ swap: () => { state = state === 'after' ? 'before' : 'after'; L.stripe = { ...(state === 'after' ? after : before) }; this.renderStripe(L); }, dispose: () => {} });
+      } else if (L.type === 'pattern') {
+        const before = { ...L.pattern };
+        L.pattern.colorA = mapHex(L.pattern.colorA);
+        L.pattern.colorB = mapHex(L.pattern.colorB);
+        const after = { ...L.pattern };
+        this.renderPattern(L);
+        let state = 'after';
+        undoOps.push({ swap: () => { state = state === 'after' ? 'before' : 'after'; L.pattern = { ...(state === 'after' ? after : before) }; this.renderPattern(L); }, dispose: () => {} });
+      }
+    }
+    const concept = this.concept;
+    const schemeBefore = [...concept.scheme];
+    const schemeAfter = from.map((c) => mapHex(c));
+    concept.scheme = [...schemeAfter];
+    let schemeState = 'after';
+    const smart = this.layers.filter((L) => L.type === 'decal' && L.decal && L.decal.recolor && L.decal.recolor.on);
+    undoOps.push({ swap: () => { schemeState = schemeState === 'after' ? 'before' : 'after'; concept.scheme = [...(schemeState === 'after' ? schemeAfter : schemeBefore)]; smart.forEach((L) => this.renderDecal(L)); }, dispose: () => {} });
+    smart.forEach((L) => this.renderDecal(L));
+    const baseBefore = this.base.color;
+    const baseAfter = mapHex(this.base.color);
+    this.base.color = baseAfter;
+    let baseState = 'after';
+    undoOps.push({ swap: () => { baseState = baseState === 'after' ? 'before' : 'after'; this.base.color = baseState === 'after' ? baseAfter : baseBefore; }, dispose: () => {} });
+    const swapAll = () => {
+      for (const o of undoOps) o.swap();
+      this.layersChanged();
+      this.emit('base');
+      this.emit('scheme');
+    };
+    this.pushUndo({ label: 'Recolour scheme', undo: swapAll, redo: swapAll, dispose: () => undoOps.forEach((o) => o.dispose()) });
+    this.layersChanged();
+    this.emit('base');
+  }
+
+  // ---------- concepts (alternative liveries in one project) ----------
+  makeConcept(name) {
+    return { id: `C${Date.now().toString(36)}${(layerCounter++).toString(36)}`, name, layers: [], base: { color: '#d8dce3', finish: 'gloss' }, activeId: null, undoStack: [], redoStack: [], votes: 0, scheme: ['#e10600', '#ffffff', '#ffd400', '#111111'] };
+  }
+
+  get concept() {
+    return this.concepts[this.conceptIndex];
+  }
+
+  /** Store the working state into the current concept object. */
+  stashConcept() {
+    const c = this.concept;
+    if (!c) return;
+    c.layers = this.layers;
+    c.base = this.base;
+    c.activeId = this.activeId;
+    c.undoStack = this.undoStack;
+    c.redoStack = this.redoStack;
+  }
+
+  switchConcept(index) {
+    if (index === this.conceptIndex || !this.concepts[index]) return;
+    this.cancelStroke();
+    this.stashConcept();
+    this.conceptIndex = index;
+    const c = this.concept;
+    this.layers = c.layers;
+    this.base = c.base;
+    this.activeId = c.activeId;
+    this.undoStack = c.undoStack;
+    this.redoStack = c.redoStack;
+    this.layersChanged();
+    this.emit('concepts');
+    this.emit('history');
+    this.emit('base');
+  }
+
+  /** New concept: a copy of the current one, or blank. */
+  addConcept(name, { duplicate = true } = {}) {
+    this.stashConcept();
+    const c = this.makeConcept(name);
+    if (duplicate) {
+      c.base = { ...this.base };
+      c.scheme = [...this.concept.scheme];
+      c.plan = this.concept.plan || null;
+      c.layers = this.layers.map((L) => {
+        const copy = this.newLayer({ ...L, id: undefined, rt: undefined, decal: L.decal ? cloneDecal(L.decal) : undefined, pattern: L.pattern ? { ...L.pattern } : undefined, stripe: L.stripe ? JSON.parse(JSON.stringify(L.stripe)) : undefined, text: L.text ? { ...L.text } : undefined });
+        this.copyInto(L.rt.texture, copy.rt);
+        return copy;
+      });
+      const ai = this.layers.indexOf(this.active);
+      c.activeId = ai >= 0 ? c.layers[ai].id : null;
+    }
+    this.concepts.push(c);
+    this.switchConcept(this.concepts.length - 1);
+    this.dirtyProject = true;
+    return c;
+  }
+
+  deleteConcept(index) {
+    if (this.concepts.length <= 1) return;
+    this.stashConcept();
+    const [c] = this.concepts.splice(index, 1);
+    for (const L of c.layers) L.rt.dispose();
+    for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
+    const next = Math.min(index, this.concepts.length - 1);
+    this.conceptIndex = -1;
+    const nc = this.concepts[next];
+    this.conceptIndex = next;
+    this.layers = nc.layers;
+    this.base = nc.base;
+    this.activeId = nc.activeId;
+    this.undoStack = nc.undoStack;
+    this.redoStack = nc.redoStack;
+    this.layersChanged();
+    this.emit('concepts');
+    this.emit('history');
+    this.emit('base');
+  }
+
+  // ---------- cockpit opening ----------
+  /** ck: {found, clear, centre: [x, z], half: [hx, hz], rim} or null. */
+  setCockpit(ck) {
+    this.cockpit = ck;
+    const u = this.ckUniforms;
+    u.ckOn.value = !!(ck && ck.found && ck.clear);
+    if (ck) {
+      u.ckC.value.set(ck.centre[0], ck.centre[1]);
+      u.ckH.value.set(Math.max(ck.half[0], 1e-4), Math.max(ck.half[1], 1e-4));
+      u.ckRim.value = ck.rim;
+    }
+    this.finalDirty = true;
+  }
+
+  cockpitActive() {
+    return !!this.ckUniforms.ckOn.value;
+  }
+
+  /** Share of a layer's paint that falls in the cockpit opening: {inside, total} in sampled texels. */
+  cockpitCover(L, res = 512) {
+    if (!this.cockpitActive() || !L.rt) return { inside: 0, total: 0 };
+    const rt = this._ckRT && this._ckRT.width === res ? this._ckRT : (this._ckRT = makeTarget(res));
+    const m = this.mats.cockpitCover;
+    m.uniforms.posTex.value = this.posRT.texture;
+    m.uniforms.nrmTex.value = this.nrmRT.texture;
+    m.uniforms.layerTex.value = L.rt.texture;
+    this.gpu.run(m, rt);
+    const px = new Uint8Array(res * res * 4);
+    this.renderer.readRenderTargetPixels(rt, 0, 0, res, res, px);
+    let inside = 0;
+    let total = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      inside += px[i];
+      total += px[i + 1];
+    }
+    return { inside: inside / 255, total: total / 255 };
+  }
+
+  // ---------- compositing ----------
+  /** Per-layer constant for a composite channel. mode 1: (clearcoat, rough, metal, brushed), mode 2: (irid, thickness, 0, 0). */
+  finishVec(name, mode) {
+    const f = FINISHES[name] || FINISHES.gloss;
+    if (mode === 2) return new THREE.Vector4(f.irid || 0, f.thick || 0, 0, 0);
+    return new THREE.Vector4(f.cc || 0, f.rough, f.metal, f.brushed || 0);
+  }
+
+  /** The layer a clipped layer is masked by: the nearest unclipped layer below it. */
+  clipBase(L) {
+    if (!L.clip) return null;
+    const i = this.layers.indexOf(L);
+    for (let j = i - 1; j >= 0; j--) if (!this.layers[j].clip) return this.layers[j];
+    return null;
+  }
+
+  rebuildCaches() {
+    const activeIdx = this.layers.indexOf(this.active);
+    const b = this.mats.blend;
+    const solid = this.mats.solid;
+    const below = activeIdx < 0 ? [] : this.layers.slice(0, activeIdx);
+    const above = activeIdx < 0 ? this.layers : this.layers.slice(activeIdx + 1);
+    for (const mode of [0, 1, 2]) {
+      const baseV = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
+      solid.uniforms.color.value.set(baseV.x, baseV.y, baseV.z, 1);
+      let acc = this.chainA;
+      let other = this.chainB;
+      this.gpu.run(solid, acc);
+      for (const L of below) {
+        if (!this.layerShown(L)) continue;
+        this.blendStep(b, acc, other, L, false, mode);
+        [acc, other] = [other, acc];
+      }
+      this.copyInto(acc.texture, [this.belowC, this.belowO, this.belowF][mode]);
+      solid.uniforms.color.value.set(0, 0, 0, 0);
+      acc = this.chainA;
+      other = this.chainB;
+      this.gpu.run(solid, acc);
+      for (const L of above) {
+        if (!this.layerShown(L)) continue;
+        this.blendStep(b, acc, other, L, true, mode);
+        [acc, other] = [other, acc];
+      }
+      this.copyInto(acc.texture, [this.aboveC, this.aboveO, this.aboveF][mode]);
+    }
+    this.cacheDirty = false;
+    this.finalDirty = true;
+  }
+
+  layerShown(L) {
+    if (!L.visible || L.opacity <= 0) return false;
+    const base = this.clipBase(L);
+    return !(L.clip && base && !base.visible);
+  }
+
+  blendStep(b, acc, out, L, premul, mode) {
+    const base = this.clipBase(L);
+    b.uniforms.accTex.value = acc.texture;
+    b.uniforms.layerTex.value = L.rt.texture;
+    b.uniforms.opacity.value = L.opacity;
+    b.uniforms.premul.value = premul;
+    b.uniforms.mode.value = mode;
+    b.uniforms.posTex.value = this.posRT.texture;
+    b.uniforms.finish.value.copy(this.finishVec(L.finish, mode));
+    b.uniforms.useClip.value = !!base;
+    b.uniforms.clipTex.value = base ? base.rt.texture : this.dummyTex;
+    this.gpu.run(b, out);
+  }
+
+  /** Final composite into the given targets (null to skip one). */
+  runFinal(colorTarget, ormTarget, toLinear, fxTarget = null) {
+    const f = this.mats.final;
+    const u = f.uniforms;
+    const L = this.active;
+    const s = this.stroke;
+    const base = L ? this.clipBase(L) : null;
+    u.posTex.value = this.posRT.texture;
+    u.seamTex.value = this.seamRT.texture;
+    u.hasLayer.value = !!(L && this.layerShown(L));
+    u.layerTex.value = L ? L.rt.texture : this.dummyTex;
+    u.layerOpacity.value = L ? L.opacity : 1;
+    u.useClip.value = !!base;
+    u.clipTex.value = base ? base.rt.texture : this.dummyTex;
+    u.hasStroke.value = !!(s && L && s.layer === L);
+    u.maskTex.value = this.maskRT.texture;
+    if (s) {
+      u.strokeColor.value.copy(s.color);
+      u.strokeOpacity.value = s.opts.opacity;
+      u.strokeErase.value = !!s.opts.erase;
+    }
+    u.toLinear.value = toLinear;
+    u.nrmTex.value = this.nrmRT.texture;
+    const targets = [colorTarget, ormTarget, fxTarget];
+    for (const mode of [0, 1, 2]) {
+      if (!targets[mode]) continue;
+      u.mode.value = mode;
+      if (mode === 0) {
+        const bc = hexToRgb(this.base.color);
+        u.ckBase.value.set(bc.x, bc.y, bc.z, 0);
+      } else u.ckBase.value.copy(this.finishVec(this.base.finish, mode));
+      u.belowTex.value = [this.belowC, this.belowO, this.belowF][mode].texture;
+      u.aboveTex.value = [this.aboveC, this.aboveO, this.aboveF][mode].texture;
+      u.finish.value.copy(this.finishVec(L ? L.finish : 'gloss', mode));
+      this.gpu.run(f, targets[mode]);
+    }
+  }
+
+  /** Call every frame; cheap when nothing changed. */
+  update() {
+    if (this.cacheDirty) this.rebuildCaches();
+    if (this.finalDirty) {
+      this.runFinal(this.outColor, this.outOrm, true, this.outFx);
+      this.finalDirty = false;
+      return true;
+    }
+    return false;
+  }
+
+  // ---------- read-back / export ----------
+  /** Final colour (sRGB) and ORM maps as RGBA8 pixel arrays (row 0 = v = 0). */
+  readMaps() {
+    if (this.cacheDirty) this.rebuildCaches();
+    const c = makeTarget(this.size);
+    const o = makeTarget(this.size);
+    const x = makeTarget(this.size);
+    this.runFinal(c, o, false, x);
+    const read = (rt) => {
+      const px = new Uint8Array(this.size * this.size * 4);
+      this.renderer.readRenderTargetPixels(rt, 0, 0, this.size, this.size, px);
+      rt.dispose();
+      return px;
+    };
+    const color = read(c);
+    const orm = read(o);
+    const fx = read(x);
+    let hasIrid = false;
+    for (let i = 0; i < fx.length; i += 4 * 97) if (fx[i] > 2) { hasIrid = true; break; }
+    return { color, orm, fx, hasIrid, size: this.size };
+  }
+
+  /** Colour of the finished livery at a UV coordinate (eyedropper). */
+  sampleColor(uv) {
+    if (this.cacheDirty) this.rebuildCaches();
+    const c = makeTarget(this.size);
+    this.runFinal(c, null, false);
+    const px = new Uint8Array(4);
+    const x = THREE.MathUtils.clamp(Math.floor(uv.x * this.size), 0, this.size - 1);
+    const y = THREE.MathUtils.clamp(Math.floor(uv.y * this.size), 0, this.size - 1);
+    this.renderer.readRenderTargetPixels(c, x, y, 1, 1, px);
+    c.dispose();
+    return px;
+  }
+
+  readLayer(layer) {
+    const px = new Uint8Array(this.size * this.size * 4);
+    this.renderer.readRenderTargetPixels(layer.rt, 0, 0, this.size, this.size, px);
+    return px;
+  }
+
+  /** Load RGBA8 pixels (row 0 = v = 0) of size×size into a layer. */
+  writeLayer(layer, pixels, size) {
+    const tex = new THREE.DataTexture(pixels, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.needsUpdate = true;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    this.copyInto(tex, layer.rt);
+    tex.dispose();
+  }
+
+  /**
+   * Move all paint to a new UV layout or atlas size.
+   * meshesOld/meshesNew: parallel arrays of geometries with the same triangle order.
+   */
+  transferLayout(pairs, newSize) {
+    const scene = new THREE.Scene();
+    for (const { oldGeo, newGeo } of pairs) {
+      if (!oldGeo || !newGeo) continue;
+      const g = new THREE.BufferGeometry();
+      // Non-indexed so each triangle carries its own old/new UVs.
+      const oi = oldGeo.index.array;
+      const ni = newGeo.index.array;
+      const ou = oldGeo.getAttribute('uv');
+      const nu = newGeo.getAttribute('uv');
+      const uv = new Float32Array(ni.length * 2);
+      const uvOld = new Float32Array(ni.length * 2);
+      for (let i = 0; i < ni.length; i++) {
+        uv[i * 2] = nu.getX(ni[i]);
+        uv[i * 2 + 1] = nu.getY(ni[i]);
+        uvOld[i * 2] = ou.getX(oi[i]);
+        uvOld[i * 2 + 1] = ou.getY(oi[i]);
+      }
+      g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+      g.setAttribute('uvOld', new THREE.BufferAttribute(uvOld, 2));
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ni.length * 3), 3));
+      const m = new THREE.Mesh(g, this.mats.transfer);
+      m.frustumCulled = false;
+      scene.add(m);
+    }
+    this.stashConcept();
+    const all = this.concepts.flatMap((c) => c.layers);
+    for (const L of all) {
+      const rt = makeTarget(newSize);
+      this.mats.transfer.uniforms.src.value = L.rt.texture;
+      this.gpu.renderScene(scene, this.gpu.camera, rt, 0x000000, 0);
+      L.rt.dispose();
+      L.rt = rt;
+    }
+    scene.traverse((o) => o.geometry && o.geometry.dispose());
+  }
+
+  disposeLayers() {
+    this.stashConcept();
+    for (const c of this.concepts) {
+      for (const L of c.layers) L.rt.dispose();
+      for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
+    }
+    this.concepts = [this.makeConcept('Concept A')];
+    this.conceptIndex = 0;
+    this.layers = [];
+    this.activeId = null;
+    this.base = this.concepts[0].base;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.layersChanged();
+    this.emit('concepts');
+    this.emit('history');
+  }
+}
+
+function visUniforms() {
+  return {
+    posTex: { value: null },
+    nrmTex: { value: null },
+    depthTex: { value: null },
+    viewProj: { value: new THREE.Matrix4() },
+    viewMat: { value: new THREE.Matrix4() },
+    camPos: { value: new THREE.Vector3() },
+    camDir: { value: new THREE.Vector3() },
+    isOrtho: { value: false },
+    depthTol: { value: 0.01 },
+    mirror: { value: false },
+    mirrorAxis: { value: 2 },
+    ownMode: { value: false },
+    ownSoft: { value: 0 },
+    usePartSet: { value: false },
+    partBits: { value: [0, 0, 0, 0, 0, 0, 0, 0] },
+    partDirs: { value: new Array(52).fill(0) },
+  };
+}
+
+function relLum([r, g, b]) {
+  const f = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function contrast(a, b) {
+  const la = relLum(a);
+  const lb = relLum(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function cloneDecal(d) {
+  return { ...d, center: d.center.clone(), dir: d.dir.clone(), up: d.up.clone(), sheet: d.sheet ? { ...d.sheet, vb: [...d.sheet.vb] } : d.sheet };
+}

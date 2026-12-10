@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' app:; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' data: blob: ws://localhost:5173 http://localhost:5173" />
+    <title>Livery Studio</title>
+    <meta name="claude:search" content="Livery Studio is a race car livery designer for a Formula Student team. People import the car CAD (STEP), paint and place logos in 3D, 2D side and top views or flat wrap sheets, and save projects to a shared team library. It looks like a dark Blender-style 3D editor with menus, a tool strip and property tabs. Also known as a car wrap designer or paint scheme editor." />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top bar: menus, workspaces, concept switcher -->
+      <header id="topbar">
+        <div class="brand"><span class="logo">◢</span></div>
+        <nav id="menubar">
+          <div class="menu" data-menu="file">File</div>
+          <div class="menu" data-menu="edit">Edit</div>
+          <div class="menu" data-menu="add">Add</div>
+          <div class="menu" data-menu="view">View</div>
+          <div class="menu" data-menu="render">Render</div>
+          <div class="menu" data-menu="help">Help</div>
+        </nav>
+        <div id="workspaces">
+          <button data-mode="3d" class="on" title="3D paint workspace (Tab toggles)">Paint 3D</button>
+          <button data-mode="2d" title="Flat 2D views workspace (Tab toggles)">Paint 2D</button>
+          <button data-mode="wrap" title="Wrap sheets: draw on the car's body panels unrolled flat, like vinyl (3)">Wrap sheets</button>
+          <button data-mode="photo" title="Place the car into a real track or paddock photo">Photo</button>
+          <button data-cmd="compare" title="Compare concepts side by side">Compare</button>
+        </div>
+        <div class="spacer"></div>
+        <label class="concept-pick" title="Livery concept">
+          <span class="muted">Concept</span>
+          <select id="conceptSelect"></select>
+        </label>
+        <button data-cmd="openBlender" class="accent" title="Export the car and open a ready-to-render scene in Blender">Open in Blender</button>
+      </header>
+
+      <div id="main">
+        <!-- Toolbar (T) -->
+        <nav id="toolbar">
+          <button data-tool="navigate" title="Move view (V). Left drag orbits.">✥</button>
+          <button data-tool="brush" class="on" title="Brush (B). Shift+click draws a straight line.">✎</button>
+          <button data-tool="eraser" title="Eraser (E)">⌫</button>
+          <button data-tool="lasso" title="Lasso fill (L). Drag a shape to fill it with the colour. Alt erases.">✂</button>
+          <button data-tool="fill" title="Fill part (G). Click a part; Shift+click fills the whole car.">◧</button>
+          <button data-tool="stripe" title="Surface stripe (S): click points along the car, double-click or Enter to finish. The stripe keeps its width over every curve.">〰</button>
+          <button data-tool="decal" title="Move decal (D). Drag; Ctrl+wheel scales, Shift+wheel rotates.">▣</button>
+          <button data-tool="picker" title="Eyedropper (I), or Alt+click with the brush">⊙</button>
+        </nav>
+
+        <section id="viewportWrap">
+          <!-- Viewport header: tool settings left, view and shading right (like Blender's 3D view header) -->
+          <div id="vpHeader">
+            <div id="toolSettings">
+              <input type="color" id="brushColor" value="#e10600" title="Colour" />
+              <input type="text" id="brushHex" value="#e10600" spellcheck="false" title="Hex colour" />
+              <div id="swatches"></div>
+              <span class="sep"></span>
+              <label class="field" title="Radius ([ and ])"><span>Radius</span><input type="range" id="brushSize" min="1" max="300" value="40" /><output id="brushSizeOut">40</output></label>
+              <label class="field" title="Hardness"><span>Hardness</span><input type="range" id="brushHardness" min="0" max="100" value="80" /><output id="brushHardnessOut">80</output></label>
+              <label class="field" title="Strength"><span>Strength</span><input type="range" id="brushOpacity" min="1" max="100" value="100" /><output id="brushOpacityOut">100</output></label>
+              <span class="sep"></span>
+              <label class="toggle" title="Mirror across the car centreline (M)"><input type="checkbox" id="symmetry" checked /><span>⇋ Mirror</span></label>
+              <label class="toggle" title="Only paint the part where the stroke starts (P)"><input type="checkbox" id="partLock" /><span>▦ Inside part</span></label>
+            </div>
+            <div class="spacer"></div>
+            <div id="viewSettings">
+              <div class="seg" id="views3d">
+                <button data-preset="front34" title="Front three-quarter">¾ F</button>
+                <button data-preset="rear34" title="Rear three-quarter">¾ R</button>
+                <button data-preset="side" title="Side">Side</button>
+                <button data-preset="top" title="Top">Top</button>
+              </div>
+              <div class="seg" id="views2d"></div>
+              <select id="lighting" title="Lighting / shading preset">
+                <option value="studio">◐ Studio</option>
+                <option value="showroom">○ Showroom</option>
+                <option value="track">☀ Track day</option>
+                <option value="sunset">◒ Sunset</option>
+                <option value="night">● Night</option>
+              </select>
+              <select id="viewQuality" title="Viewport quality: High adds ambient occlusion and smoother edges (needs a decent graphics card)">
+                <option value="high">✦ High</option>
+                <option value="fast">✧ Fast</option>
+              </select>
+              <select id="heatMode" title="Check overlays: how much wrap vinyl stretches, or how fine the texture detail is">
+                <option value="">◇ Normal</option>
+                <option value="stretch">◈ Wrap stretch</option>
+                <option value="detail">◈ Texture detail</option>
+              </select>
+              <label class="toggle" id="flatWrap" title="2D: flat colours without lighting"><input type="checkbox" id="flat2d" checked /><span>Flat</span></label>
+            </div>
+          </div>
+          <div id="viewport"></div>
+          <div id="wrapEditor" hidden></div>
+          <div class="heat-legend" id="heatLegend" hidden><div class="title"></div><div class="bar"></div><div class="ticks"></div></div>
+          <div id="brushCursor"></div>
+          <canvas id="lassoCanvas"></canvas>
+          <div id="viewLabel"></div>
+          <div id="welcome">
+            <h1><span class="logo">◢</span> Livery Studio</h1>
+            <p>Design race car liveries in 2D and 3D, then render them in Blender.</p>
+            <div class="row">
+              <button data-cmd="import" class="accent big">Import car CAD…</button>
+              <button data-cmd="demo" class="big">Try the demo car</button>
+              <button data-cmd="open" class="big">Open project…</button>
+            </div>
+            <div id="teamWelcome" hidden></div>
+            <div class="row" id="recoverRow" hidden><button data-cmd="recover" class="big">⟲ Recover unsaved work</button><span id="recoverInfo" class="hint"></span></div>
+            <p class="hint">From Autodesk Inventor: <b>File → Export → CAD Format → STEP (*.stp)</b>. STEP keeps the parts separate. STL, OBJ, IGES and GLB also work.</p>
+            <label class="hint">Tessellation quality
+              <select id="importQuality">
+                <option value="draft">Draft (fast)</option>
+                <option value="normal" selected>Normal</option>
+                <option value="fine">Fine (smooth, slower)</option>
+              </select>
+            </label>
+          </div>
+          <div id="busy"><div class="spinner"></div><div id="busyText">Working…</div><div id="busyBar"><div></div></div></div>
+        </section>
+
+        <!-- Properties editor (N) with a vertical tab strip -->
+        <aside id="side">
+          <div id="propTabs">
+            <button data-tab="layers" class="on" title="Layers">☰</button>
+            <button data-tab="colours" title="Colours, palettes and templates">◕</button>
+            <button data-tab="concepts" title="Concepts">⧉</button>
+            <button data-tab="sponsors" title="Sponsor logo library">🏷</button>
+            <button data-tab="history" title="Undo history (Ctrl+Alt+Z)">🕘</button>
+            <button data-tab="photo" title="Photo preview">🖼</button>
+            <button data-tab="render" title="Render and export">📷</button>
+            <button data-tab="rules" title="FSAE rules check">⚑</button>
+            <button data-tab="car" title="Car model">⚙</button>
+          </div>
+          <div id="propBody">
+            <section class="tab" data-tab="layers">
+              <div class="sub"><div class="sub-head">Layers
+                <div class="head-btns">
+                  <button data-cmd="addMenu" title="Add layer (Shift+A)">＋ Add</button>
+                </div></div>
+                <ul id="layerList"></ul>
+                <div class="layer-actions">
+                  <button data-cmd="layerUp" title="Move up">▲</button>
+                  <button data-cmd="layerDown" title="Move down">▼</button>
+                  <button data-cmd="layerDup" title="Duplicate (Shift+D)">Duplicate</button>
+                  <button data-cmd="layerDelete" title="Delete (X)">Delete</button>
+                </div>
+              </div>
+              <div class="sub"><div class="sub-head">Layer properties</div><div id="layerProps" class="props"></div></div>
+              <div class="sub"><div class="sub-head">Base paint</div>
+                <div class="props">
+                  <label>Colour</label><input type="color" id="baseColor" value="#d8dce3" />
+                  <label>Finish</label><select id="baseFinish"></select>
+                </div>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="colours" hidden>
+              <div class="sub"><div class="sub-head">Colour scheme</div>
+                <p class="muted small">The concept's scheme. Changing a slot recolours the whole livery.</p>
+                <div id="schemeSlots"></div>
+              </div>
+              <div class="sub"><div class="sub-head">Palettes
+                <div class="head-btns"><button data-cmd="savePalette" title="Save the current scheme as a palette">Save current</button></div></div>
+                <p class="muted small">Click a palette to swap the livery to it in one go.</p>
+                <div id="paletteList"></div>
+              </div>
+              <div class="sub"><div class="sub-head">Templates</div>
+                <p class="muted small">Adds a classic layout as editable layers, in your scheme colours.</p>
+                <div id="templateList"></div>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="concepts" hidden>
+              <div class="sub"><div class="sub-head">Concepts
+                <div class="head-btns">
+                  <button data-cmd="conceptDup" title="Copy the current concept">＋ Copy</button>
+                  <button data-cmd="conceptNew" title="Start a blank concept">＋ Blank</button>
+                </div></div>
+                <ul id="conceptList"></ul>
+              </div>
+              <div class="sub"><div class="sub-head">AI livery designer</div>
+                <p class="muted small">Works with any AI chat (Claude, ChatGPT, Gemini…). The app sends nothing anywhere: you copy instructions in and paste plans back.</p>
+                <p class="step">1. Give the AI the brief</p>
+                <p class="muted small">Copy the instructions into a new AI chat and attach the panel sheet (every surface of the car laid out flat, the AI designs on these) and the review sheet (the whole car), then describe the style you want.</p>
+                <div class="btn-row"><button data-cmd="copyPlanPrompt" class="accent">Copy AI instructions</button></div>
+                <div class="btn-row"><button data-cmd="savePanelSheet">Panel sheet…</button><button data-cmd="saveReviewSheet">Review sheet…</button></div>
+                <div class="btn-row"><button data-cmd="savePlanPrompt">Save instructions as file…</button><button data-cmd="togglePlanPrompt">Show</button></div>
+                <textarea id="planPrompt" readonly hidden spellcheck="false"></textarea>
+                <p class="step">2. Bring the plan back</p>
+                <textarea id="planInput" placeholder="Paste the AI's answer here (the whole message is fine)…" spellcheck="false"></textarea>
+                <div class="btn-row"><button data-cmd="buildPlan" class="accent" title="Every concept in the plan becomes a new concept">Build as new concepts</button><button data-cmd="updatePlan" title="Rebuild the current concept from the plan's first concept. Layers you added by hand stay on top. One undo step.">Update current concept</button></div>
+                <div class="btn-row"><button data-cmd="importPlan">Import plan file…</button></div>
+                <p class="step">3. Review and refine, round after round</p>
+                <p class="muted small">Save the panel sheet and review sheet of the current concept, copy the review prompt, and give all three to the AI. It critiques the design and returns a revised plan: paste it above and press "Update current concept".</p>
+                <textarea id="planNotes" placeholder="Your notes for the AI this round (optional), e.g. 'make the sweep bolder, more space for the sponsor on the sidepod'…" spellcheck="false"></textarea>
+                <div class="btn-row"><button data-cmd="savePanelSheet">Panel sheet…</button><button data-cmd="saveReviewSheet">Review sheet…</button></div>
+                <div class="btn-row"><button data-cmd="copyReviewPrompt" class="accent">Copy review prompt</button></div>
+                <div id="planResult" class="muted small"></div>
+              </div>
+              <div class="sub"><div class="sub-head">Team vote</div>
+                <p class="muted small">Compare all concepts side by side, count votes and export a one-page concept sheet.</p>
+                <div class="btn-row"><button data-cmd="compare" class="accent">Compare side by side</button></div>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="sponsors" hidden>
+              <div class="sub"><div class="sub-head">Sponsor library
+                <div class="head-btns"><button data-cmd="addSponsors" title="Add logo images (PNG with transparency works best, SVG and JPG too)">＋ Add logos…</button></div></div>
+                <p class="muted small" id="sponsorNote">Your team's sponsor logos, kept between projects. Click one to place it on the car. Logos placed from here recolour to fit the livery; switch that off per decal in its layer properties.</p>
+                <div id="sponsorGrid"></div>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="history" hidden>
+              <div class="sub"><div class="sub-head">Undo history</div>
+                <p class="muted small">Click a step to jump back (or forward) to it. Each concept keeps its own history.</p>
+                <ul id="historyList"></ul>
+              </div>
+              <div class="sub"><div class="sub-head">Auto-save</div>
+                <div class="props">
+                  <label>Every</label>
+                  <select id="autosaveEvery"><option value="0">Off</option><option value="1">1 minute</option><option value="2" selected>2 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option></select>
+                  <label>Project file</label>
+                  <label class="inline" title="Also write to the open .livery file, not just the recovery copy"><input type="checkbox" id="autosaveProject" /> Save the project file too</label>
+                </div>
+                <p class="muted small" id="autosaveInfo">A recovery copy is kept in the app. If the app closes unexpectedly, the start screen offers to recover it.</p>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="photo" hidden>
+              <div class="sub"><div class="sub-head">Photo preview
+                <div class="head-btns"><button data-cmd="choosePhoto">Choose photo…</button></div></div>
+                <p class="muted small">Put a track or paddock photo behind the car. Orbit (middle mouse) and zoom to place the car, then match the lens. Lighting and reflections are taken from the photo.</p>
+                <div class="props" id="photoProps">
+                  <label>Lens (FOV)</label><input type="range" id="phFov" min="12" max="75" step="1" value="40" />
+                  <label>Sun direction</label><input type="range" id="phAz" min="-180" max="180" step="1" value="40" />
+                  <label>Sun height</label><input type="range" id="phEl" min="3" max="89" step="1" value="40" />
+                  <label>Sun strength</label><input type="range" id="phSun" min="0" max="6" step="0.05" value="2" />
+                  <label>Sun colour</label><input type="color" id="phSunColor" value="#fff4e6" />
+                  <label>Reflections</label><input type="range" id="phEnv" min="0" max="2.5" step="0.05" value="1" />
+                  <label>Exposure</label><input type="range" id="phExp" min="0.3" max="2" step="0.02" value="1" />
+                  <label>Shadow</label><input type="range" id="phShadow" min="0" max="1" step="0.02" value="0.55" />
+                </div>
+                <div class="btn-row"><button data-cmd="photoAuto" title="Estimate sun, colours and brightness from the photo">Auto-match lighting</button></div>
+                <div class="btn-row"><button data-cmd="renderPhoto" class="accent">Render photo…</button></div>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="render" hidden>
+              <div class="sub"><div class="sub-head">Wrap templates (print)</div>
+                <p class="muted small">Every body panel unrolled flat at 1:1 scale with bleed, a magenta cut line, seam labels and a 100 mm scale bar: one PDF for the print shop plus SVG and PNG files.</p>
+                <div class="props">
+                  <label>Panels</label><select id="wtWhich"><option value="art">Panels with artwork or paint</option><option value="all">All panels</option><option value="current">Panel open in Wrap sheets</option></select>
+                  <label>Resolution</label><select id="wtPpm"><option value="2">2 px/mm (50 dpi, draft)</option><option value="4" selected>4 px/mm (100 dpi)</option><option value="6">6 px/mm (150 dpi)</option></select>
+                  <label>Bleed</label><select id="wtBleed"><option value="3">3 mm</option><option value="5" selected>5 mm</option><option value="10">10 mm</option></select>
+                </div>
+                <div class="btn-row"><button data-cmd="wrapTemplates" class="accent">Export wrap templates…</button></div>
+              </div>
+              <div class="sub"><div class="sub-head">Blender</div>
+                <p class="muted small">Exports the car with the livery baked in plus a script that builds a lit scene with a turntable camera, using the current lighting preset.</p>
+                <div class="btn-row">
+                  <button data-cmd="openBlender" class="accent" id="blenderBtn2">Open in Blender</button>
+                  <button data-cmd="exportBlenderScene" class="desktop-only">Save scene folder…</button>
+                </div>
+                <div class="btn-row desktop-only"><button data-cmd="locateBlender">Locate Blender…</button><span id="blenderPath" class="muted small"></span></div>
+                <div class="btn-row"><button data-cmd="exportGlb">Export GLB only…</button><button data-cmd="exportTextures">Texture maps…</button></div>
+              </div>
+              <div class="sub desktop-only"><div class="sub-head">Live link to Blender</div>
+                <p class="muted small">Keeps a Blender scene in step with this app: every paint change shows up on the car in Blender within a few seconds. Selecting a part or moving the view in Blender is sent back here.</p>
+                <div class="btn-row">
+                  <button data-cmd="liveLinkBlender" class="accent" title="Start the link, install the add-on and open Blender connected">Open Blender with live link</button>
+                </div>
+                <div class="btn-row"><button id="liveLinkBtn" data-cmd="liveLink">Start live link</button><span id="liveLinkStatus" class="muted small">Off</span></div>
+                <div class="btn-row"><button data-cmd="saveBlenderAddon">Save Blender add-on…</button></div>
+              </div>
+              <div class="sub"><div class="sub-head">Preview images</div>
+                <div class="checks" id="renderAngles">
+                  <label><input type="checkbox" name="front34" checked /> ¾ front</label>
+                  <label><input type="checkbox" name="rear34" checked /> ¾ rear</label>
+                  <label><input type="checkbox" name="side" checked /> Side</label>
+                  <label><input type="checkbox" name="top" checked /> Top</label>
+                  <label><input type="checkbox" name="front" /> Front</label>
+                  <label><input type="checkbox" name="rear" /> Rear</label>
+                </div>
+                <div class="props">
+                  <label>Size</label>
+                  <select id="renderSize">
+                    <option value="1920x1080">1920 × 1080</option>
+                    <option value="2560x1440">2560 × 1440</option>
+                    <option value="3840x2160">3840 × 2160</option>
+                  </select>
+                  <label>Background</label>
+                  <label class="inline"><input type="checkbox" id="renderTransparent" /> Transparent</label>
+                </div>
+                <div class="btn-row"><button data-cmd="renderPreviews" class="accent">Render images…</button></div>
+              </div>
+              <div class="sub"><div class="sub-head">Turntable video</div>
+                <div class="props">
+                  <label>Length</label>
+                  <select id="ttSeconds"><option value="6">6 s</option><option value="8" selected>8 s</option><option value="12">12 s</option></select>
+                  <label>Size</label>
+                  <select id="ttSize"><option value="1280x720">1280 × 720</option><option value="1920x1080" selected>1920 × 1080</option><option value="1080x1080">1080 × 1080 (square)</option></select>
+                </div>
+                <div class="btn-row"><button data-cmd="turntable" class="accent">Render video…</button></div>
+              </div>
+              <div id="renderThumbs"></div>
+            </section>
+
+            <section class="tab" data-tab="rules" hidden>
+              <div class="sub"><div class="sub-head">FSAE 2027 rules</div>
+                <p class="muted small">Checks the livery against the rules that tech inspection looks at: car number (VE.1.1), school name (VE.1.2), SAE logo (VE.1.3), inspection sticker space (VE.1.4) and the electrical symbol (IC.9.1.3 / EV.8.10.5). The AI instructions include these rules too.</p>
+                <div class="props">
+                  <label>Car number</label><input id="ruleNumber" placeholder="e.g. 27" maxlength="3" />
+                  <label>School name</label><input id="ruleSchool" placeholder="as it appears on the car" />
+                  <label>Car</label>
+                  <select id="rulePower"><option value="IC">Combustion (IC)</option><option value="EV">Electric (EV)</option></select>
+                  <label>Number plates</label>
+                  <select id="rulePlate"><option value="white-on-black">White on black</option><option value="black-on-white">Black on white</option></select>
+                  <label>Plate shape</label>
+                  <select id="ruleShape"><option value="rounded">Rounded rectangle</option><option value="rect">Rectangle</option><option value="square">Square</option><option value="oval">Oval</option><option value="round">Round</option></select>
+                  <label>Digit height</label>
+                  <select id="ruleDigitH"><option value="150">150 mm (minimum)</option><option value="180" selected>180 mm</option><option value="200">200 mm</option><option value="250">250 mm</option></select>
+                </div>
+                <div class="btn-row"><button data-cmd="addNumbers">Add car numbers</button><button data-cmd="addSchool">Add school name</button><button data-cmd="addSymbol">Add electrical symbol</button></div>
+                <div class="btn-row"><label class="inline"><input type="checkbox" id="ruleGuides" checked /> Show the sticker area on the car</label></div>
+                <div class="btn-row"><button data-cmd="checkRules" class="accent">Check livery</button></div>
+              </div>
+              <div class="sub"><div class="sub-head">Results</div>
+                <ul id="ruleResults" class="rule-results"><li class="muted small">Press "Check livery".</li></ul>
+              </div>
+            </section>
+
+            <section class="tab" data-tab="car" hidden>
+              <div class="sub"><div class="sub-head">Car model</div>
+                <div id="modelInfo" class="muted">No model loaded.</div>
+                <div class="btn-row">
+                  <span class="muted">Orientation</span>
+                  <button data-cmd="rotX" title="Roll 90° about the length axis">⟲ X</button>
+                  <button data-cmd="rotY" title="Turn around (swap nose and tail)">⟲ Y</button>
+                  <button data-cmd="rotZ" title="Pitch 90°">⟲ Z</button>
+                </div>
+                <div class="props">
+                  <label>Texture</label>
+                  <select id="atlasSize">
+                    <option value="2048">2048 px (fast)</option>
+                    <option value="4096">4096 px (sharp)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="sub"><div class="sub-head">Cockpit opening</div>
+                <p class="muted small">The driver's opening is not livery space: inside it every part shows plain base paint (in 3D, wrap sheets, print templates and Blender), AI designers are told to keep clear of it, and plans that put artwork there get a warning.</p>
+                <label class="inline"><input type="checkbox" id="ckFound" /> Car has a driver's opening</label>
+                <label class="inline"><input type="checkbox" id="ckClear" checked /> Keep cockpit opening clear</label>
+                <div class="props" id="ckProps">
+                  <label>Centre X (mm)</label><input type="number" id="ckCx" step="5" />
+                  <label>Centre Z (mm)</label><input type="number" id="ckCz" step="5" />
+                  <label>Length (mm)</label><input type="number" id="ckLx" step="5" min="10" />
+                  <label>Width (mm)</label><input type="number" id="ckLz" step="5" min="10" />
+                  <label>Rim height (mm)</label><input type="number" id="ckRim" step="5" />
+                </div>
+                <div class="btn-row"><button data-cmd="cockpitDetect" title="Look down on the car and find the hole in the bodywork again">Find cockpit opening</button></div>
+                <div id="ckInfo" class="muted small"></div>
+              </div>
+              <div class="sub"><div class="sub-head">Parts</div>
+                <p class="muted small">Untick parts that don't need paint (frame, suspension, engine) to give the bodywork more texture detail.</p>
+                <ul id="partList"></ul>
+              </div>
+            </section>
+          </div>
+        </aside>
+      </div>
+      <footer id="status"><span id="hints"></span><span id="statusText">Ready</span><span id="liveLinkDot" hidden title="Blender live link">● Blender</span><span id="statusRight"></span></footer>
+    </div>
+
+    <div id="popup" hidden></div>
+
+    <dialog id="textDialog">
+      <form method="dialog">
+        <h2>Text decal</h2>
+        <label>Text <input name="text" value="42" /></label>
+        <label>Font
+          <select name="font">
+            <option value="'Arial Black', 'Helvetica Neue', Arial, sans-serif">Arial Black</option>
+            <option value="Impact, 'Arial Narrow Bold', sans-serif">Impact</option>
+            <option value="'Segoe UI', Roboto, sans-serif">Segoe UI</option>
+            <option value="'Trebuchet MS', sans-serif">Trebuchet</option>
+            <option value="Georgia, serif">Georgia</option>
+            <option value="'Courier New', monospace">Courier</option>
+          </select>
+        </label>
+        <div class="row2">
+          <label>Fill <input type="color" name="color" value="#ffffff" /></label>
+          <label>Outline <input type="color" name="outline" value="#000000" /></label>
+          <label>Width <input type="number" name="outlineWidth" value="0" min="0" max="40" /></label>
+        </div>
+        <div class="row2">
+          <label><input type="checkbox" name="italic" checked /> Italic</label>
+          <label><input type="checkbox" name="bold" checked /> Bold</label>
+        </div>
+        <menu>
+          <button value="cancel">Cancel</button>
+          <button value="ok" class="accent">OK</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="compareDialog">
+      <form method="dialog">
+        <div class="dlg-head">
+          <h2>Compare concepts</h2>
+          <div class="spacer"></div>
+          <select id="compareAngle">
+            <option value="front34">¾ front</option>
+            <option value="rear34">¾ rear</option>
+            <option value="side">Side</option>
+            <option value="top">Top</option>
+          </select>
+          <button type="button" id="compareRefresh">Re-render</button>
+        </div>
+        <div id="compareGrid"></div>
+        <menu>
+          <label class="inline">Sheet title <input id="sheetTitle" value="Livery concepts" /></label>
+          <div class="spacer"></div>
+          <button value="cancel">Close</button>
+          <button type="button" id="exportSheet" class="accent">Export concept sheet…</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

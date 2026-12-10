@@ -1,0 +1,213 @@
+{
+ "source": "car.stp",
+ "scale": 0.0001,
+ "parts": [
+  {
+   "name": "Nose cone",
+   "paintable": true,
+   "vertices": 1815,
+   "triangles": 2990,
+   "posOffset": 0,
+   "idxOffset": 21780,
+   "nrmOffset": 57660
+  },
+  {
+   "name": "Monocoque",
+   "paintable": true,
+   "vertices": 3209,
+   "triangles": 3984,
+   "posOffset": 63108,
+   "idxOffset": 101616,
+   "nrmOffset": 149424
+  },
+  {
+   "name": "Engine cover",
+   "paintable": true,
+   "vertices": 2924,
+   "triangles": 3128,
+   "posOffset": 159052,
+   "idxOffset": 194140,
+   "nrmOffset": 231676
+  },
+  {
+   "name": "Headrest",
+   "paintable": true,
+   "vertices": 936,
+   "triangles": 1044,
+   "posOffset": 240448,
+   "idxOffset": 251680,
+   "nrmOffset": 264208
+  },
+  {
+   "name": "Driver",
+   "paintable": false,
+   "vertices": 2748,
+   "triangles": 3802,
+   "posOffset": 267016,
+   "idxOffset": 299992,
+   "nrmOffset": 345616
+  },
+  {
+   "name": "Front wing main plane",
+   "paintable": true,
+   "vertices": 1105,
+   "triangles": 1762,
+   "posOffset": 353860,
+   "idxOffset": 367120,
+   "nrmOffset": 388264
+  },
+  {
+   "name": "Front wing flaps",
+   "paintable": true,
+   "vertices": 1628,
+   "triangles": 2712,
+   "posOffset": 391580,
+   "idxOffset": 411116,
+   "nrmOffset": 443660
+  },
+  {
+   "name": "Front wing endplate L",
+   "paintable": true,
+   "vertices": 839,
+   "triangles": 1036,
+   "posOffset": 448544,
+   "idxOffset": 458612,
+   "nrmOffset": 471044
+  },
+  {
+   "name": "Front wing endplate R",
+   "paintable": true,
+   "vertices": 841,
+   "triangles": 1040,
+   "posOffset": 473564,
+   "idxOffset": 483656,
+   "nrmOffset": 496136
+  },
+  {
+   "name": "Front wing inplates",
+   "paintable": true,
+   "vertices": 336,
+   "triangles": 288,
+   "posOffset": 498660,
+   "idxOffset": 502692,
+   "nrmOffset": 506148
+  },
+  {
+   "name": "Sidepod L",
+   "paintable": true,
+   "vertices": 2545,
+   "triangles": 3714,
+   "posOffset": 507156,
+   "idxOffset": 537696,
+   "nrmOffset": 582264
+  },
+  {
+   "name": "Undertray fence L",
+   "paintable": true,
+   "vertices": 528,
+   "triangles": 616,
+   "posOffset": 589900,
+   "idxOffset": 596236,
+   "nrmOffset": 603628
+  },
+  {
+   "name": "Sidepod R",
+   "paintable": true,
+   "vertices": 2558,
+   "triangles": 3739,
+   "posOffset": 605212,
+   "idxOffset": 635908,
+   "nrmOffset": 680776
+  },
+  {
+   "name": "Undertray fence R",
+   "paintable": true,
+   "vertices": 521,
+   "triangles": 604,
+   "posOffset": 688452,
+   "idxOffset": 694704,
+   "nrmOffset": 701952
+  },
+  {
+   "name": "Floor",
+   "paintable": true,
+   "vertices": 1655,
+   "triangles": 2421,
+   "posOffset": 703516,
+   "idxOffset": 723376,
+   "nrmOffset": 752428
+  },
+  {
+   "name": "Rear wing main plane",
+   "paintable": true,
+   "vertices": 4404,
+   "triangles": 8534,
+   "posOffset": 757396,
+   "idxOffset": 810244,
+   "nrmOffset": 912652
+  },
+  {
+   "name": "Rear wing flaps",
+   "paintable": true,
+   "vertices": 690,
+   "triangles": 944,
+   "posOffset": 925864,
+   "idxOffset": 934144,
+   "nrmOffset": 945472
+  },
+  {
+   "name": "Rear wing endplate L",
+   "paintable": true,
+   "vertices": 232,
+   "triangles": 208,
+   "posOffset": 947544,
+   "idxOffset": 950328,
+   "nrmOffset": 952824
+  },
+  {
+   "name": "Rear wing endplate R",
+   "paintable": true,
+   "vertices": 232,
+   "triangles": 208,
+   "posOffset": 953520,
+   "idxOffset": 956304,
+   "nrmOffset": 958800
+  },
+  {
+   "name": "Roll hoop",
+   "paintable": true,
+   "vertices": 1487,
+   "triangles": 1756,
+   "posOffset": 959496,
+   "idxOffset": 977340,
+   "nrmOffset": 998412
+  },
+  {
+   "name": "Suspension",
+   "paintable": false,
+   "vertices": 5749,
+   "triangles": 5780,
+   "posOffset": 1002876,
+   "idxOffset": 1071864,
+   "nrmOffset": 1141224
+  },
+  {
+   "name": "Tyres",
+   "paintable": false,
+   "vertices": 4788,
+   "triangles": 7952,
+   "posOffset": 1158472,
+   "idxOffset": 1215928,
+   "nrmOffset": 1311352
+  },
+  {
+   "name": "Rims",
+   "paintable": false,
+   "vertices": 520,
+   "triangles": 496,
+   "posOffset": 1325716,
+   "idxOffset": 1331956,
+   "nrmOffset": 1337908
+  }
+ ]
+}
