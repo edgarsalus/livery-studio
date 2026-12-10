@@ -175,7 +175,8 @@ export class TeamLibrary {
     }
     w.append(head);
     if (!this.rows) {
-      w.append(el('div', 'hint', this.state.error ? 'The team library could not be reached. Reload the page to try again.' : this.state.slow ? 'Still connecting to the team library…' : 'Loading team projects…'));
+      const msg = this.state.error ? `The team library could not be reached.${typeof this.state.error === 'string' && this.state.error !== 'unavailable' ? ` (${this.state.error})` : ' Reload the page to try again.'}` : this.state.slow ? 'Still connecting to the team library…' : 'Loading team projects…';
+      w.append(el('div', 'hint', msg));
       return;
     }
     if (!this.rows.length) {

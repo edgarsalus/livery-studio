@@ -24,6 +24,8 @@ function check({ data, error }) {
 function friendly(e) {
   const m = (e && (e.message || e.error_description || e.error)) || String(e);
   if (/Payload too large|exceeded the maximum allowed size/i.test(m)) return 'This project is too large for the team storage (Supabase free plan: 50 MB per file).';
+  if (/schema cache|does not exist|permission denied/i.test(m)) return `The team database is not set up yet: run supabase/setup.sql in Supabase's SQL Editor. Details: ${m}`;
+  if (/Invalid API key|No API key|JWT/i.test(m)) return `Supabase did not accept the page's key. Check src/config.js. Details: ${m}`;
   if (/Failed to fetch|NetworkError/i.test(m)) return 'The team library could not be reached. Check your internet connection and try again.';
   return m;
 }

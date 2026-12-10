@@ -75,6 +75,15 @@ create policy "team change" on public.sponsors for update to anon using (true) w
 drop policy if exists "team locks" on public.locks;
 create policy "team locks" on public.locks for all to anon using (true) with check (true);
 
+-- Table access for the page (newer Supabase projects no longer grant this automatically).
+grant usage on schema public to anon;
+grant select, insert, update on public.projects to anon;
+grant select, insert on public.project_versions to anon;
+grant select, insert, update on public.sponsors to anon;
+grant select, insert, update, delete on public.locks to anon;
+grant usage, select on all sequences in schema public to anon;
+notify pgrst, 'reload schema';
+
 -- File storage: a public bucket. The page can upload new files and read them, never overwrite or delete.
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('livery', 'livery', true, 52428800)
