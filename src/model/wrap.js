@@ -6,7 +6,15 @@
 import * as THREE from 'three';
 
 const SMOOTH_COS = Math.cos(THREE.MathUtils.degToRad(42)); // faces closer than this stay on one sheet
-const MAX_DEPTH = 5;
+// A sheet is accepted when less than BAD_OK of its area stretches or squeezes the vinyl beyond these limits
+// (area ratio outside BAD_LO..BAD_HI, or more than BAD_STRETCH along any direction); otherwise it is split.
+// tools/wrap-metrics.mjs measures the result on the demo car (env WRAP_* overrides these for experiments).
+const env = (k, d) => Number((globalThis.process && globalThis.process.env && globalThis.process.env[k]) || d);
+const MAX_DEPTH = env('WRAP_DEPTH', 5);
+const BAD_LO = env('WRAP_LO', 0.8);
+const BAD_HI = env('WRAP_HI', 1.25);
+const BAD_STRETCH = env('WRAP_STRETCH', 1.2);
+const BAD_OK = env('WRAP_OK', 0.06);
 
 class UnionFind {
   constructor(n) {
@@ -343,6 +351,31 @@ function lscm(T, tris) {
   return { verts, uv, local };
 }
 
+/** Worst linear stretch or squeeze of one flattened triangle (1 = none): singular values of the car -> sheet map. */
+function stretchOf(T, L, t, sk) {
+  const i0 = T.W[t * 3], i1 = T.W[t * 3 + 1], i2 = T.W[t * 3 + 2];
+  const w = T.wpos;
+  const e1x = w[i1 * 3] - w[i0 * 3], e1y = w[i1 * 3 + 1] - w[i0 * 3 + 1], e1z = w[i1 * 3 + 2] - w[i0 * 3 + 2];
+  const e2x = w[i2 * 3] - w[i0 * 3], e2y = w[i2 * 3 + 1] - w[i0 * 3 + 1], e2z = w[i2 * 3 + 2] - w[i0 * 3 + 2];
+  const l1 = Math.hypot(e1x, e1y, e1z);
+  if (l1 < 1e-12) return 1;
+  // triangle in its own plane: p1 = (l1, 0), p2 = (x2, y2)
+  const x2 = (e1x * e2x + e1y * e2y + e1z * e2z) / l1;
+  const y2 = Math.sqrt(Math.max(0, e2x * e2x + e2y * e2y + e2z * e2z - x2 * x2));
+  if (y2 < 1e-12) return 1;
+  const a = L.local.get(i0), b = L.local.get(i1), c = L.local.get(i2);
+  const u = L.uv;
+  const q1x = (u[b * 2] - u[a * 2]) * sk, q1y = (u[b * 2 + 1] - u[a * 2 + 1]) * sk;
+  const q2x = (u[c * 2] - u[a * 2]) * sk, q2y = (u[c * 2 + 1] - u[a * 2 + 1]) * sk;
+  // J = Q P^-1, P = [[l1, x2], [0, y2]]
+  const j11 = q1x / l1, j21 = q1y / l1;
+  const j12 = (q2x - j11 * x2) / y2, j22 = (q2y - j21 * x2) / y2;
+  const E = j11 * j11 + j21 * j21, F = j11 * j12 + j21 * j22, G = j12 * j12 + j22 * j22;
+  const r = Math.sqrt(((E - G) / 2) ** 2 + F * F);
+  const s1 = Math.sqrt(Math.max(0, (E + G) / 2 + r)), s2 = Math.sqrt(Math.max(0, (E + G) / 2 - r));
+  return s2 < 1e-9 ? 99 : Math.max(s1, 1 / s2);
+}
+
 /** Area distortion and flips of a flattened region: share of the area that is badly stretched. */
 function quality(T, tris, L) {
   const s2 = (t) => {
@@ -364,7 +397,7 @@ function quality(T, tris, L) {
     if (T.area[t] < 1e-12) continue;
     const a2 = s2(t) * k;
     const ratio = a2 / T.area[t];
-    if (ratio <= 0 || ratio < 0.6 || ratio > 1.7) bad += T.area[t];
+    if (ratio <= 0 || ratio < BAD_LO || ratio > BAD_HI || stretchOf(T, L, t, Math.sqrt(k)) > BAD_STRETCH) bad += T.area[t];
     // Folded-over or wildly stretched slivers: small on the car but they can smear across the flat sheet.
     let sliver = false;
     if (ratio > 0 && ratio <= 4) {
@@ -414,8 +447,32 @@ function splitByNormals(T, tris) {
     if (y < -0.25) down += T.area[t];
   }
   if (up > tot * 0.1 && down > tot * 0.1) {
+    // a fixed cut (not 2-means, which drifts sideways and cuts the top asymmetrically)
+    const upper = tris.filter((t) => T.fn[t * 3 + 1] >= -0.2);
+    const lower = tris.filter((t) => T.fn[t * 3 + 1] < -0.2);
+    if (upper.length && lower.length) return [...components(T, upper, { smooth: false }), ...components(T, lower, { smooth: false })];
     c1 = [0, 1, 0];
     c2 = [0, -1, 0];
+  }
+  // Bodywork that wraps over the centreline (nose, tub, engine cover top): cut it into a top and two sides,
+  // mirror-symmetric, so the cuts follow the body's shoulder lines and the top stays one piece.
+  if (!(up > tot * 0.1 && down > tot * 0.1)) {
+    let left = 0, right = 0, top = 0;
+    for (const t of tris) {
+      const z = T.fn[t * 3 + 2], y = T.fn[t * 3 + 1];
+      if (z > 0.35) right += T.area[t];
+      if (z < -0.35) left += T.area[t];
+      if (y > 0.5) top += T.area[t];
+    }
+    if (left > tot * 0.1 && right > tot * 0.1 && top > tot * 0.1) {
+      const side = (t) => {
+        const y = T.fn[t * 3 + 1], z = T.fn[t * 3 + 2];
+        return y >= Math.abs(z) - 0.2 ? 0 : z > 0 ? 1 : 2;
+      };
+      const groups = [[], [], []];
+      for (const t of tris) groups[side(t)].push(t);
+      if (groups.every((g) => g.length)) return groups.flatMap((g) => components(T, g, { smooth: false }));
+    }
   }
   let lab = new Uint8Array(tris.length);
   for (let it = 0; it < 12; it++) {
@@ -436,21 +493,35 @@ function splitByNormals(T, tris) {
   }
   const A = tris.filter((_, i) => !lab[i]);
   const B = tris.filter((_, i) => lab[i]);
-  if (!A.length || !B.length) {
-    // Same direction everywhere (a strip that winds or a closed loop): cut it in half along its longest extent.
-    const ext = [0, 1, 2].map((k) => {
-      let lo = Infinity, hi = -Infinity;
-      for (const t of tris) {
-        const v = T.wpos[T.W[t * 3] * 3 + k];
-        lo = Math.min(lo, v);
-        hi = Math.max(hi, v);
-      }
-      return [hi - lo, (lo + hi) / 2, k];
-    }).sort((a, b) => b[0] - a[0])[0];
-    const half = (t) => T.wpos[T.W[t * 3] * 3 + ext[2]] < ext[1];
-    return [...components(T, tris.filter(half), { smooth: false }), ...components(T, tris.filter((t) => !half(t)), { smooth: false })];
-  }
+  if (!A.length || !B.length) return splitByExtent(T, tris);
   return [...components(T, A, { smooth: false }), ...components(T, B, { smooth: false })];
+}
+
+/** Length of the area-weighted mean normal (1 = all faces point the same way, 0 = a closed tube). */
+function facesOneWay(T, tris) {
+  let x = 0, y = 0, z = 0, a = 0;
+  for (const t of tris) {
+    x += T.fn[t * 3] * T.area[t];
+    y += T.fn[t * 3 + 1] * T.area[t];
+    z += T.fn[t * 3 + 2] * T.area[t];
+    a += T.area[t];
+  }
+  return a > 0 ? Math.hypot(x, y, z) / a : 0;
+}
+
+/** Cut a region in half across its longest extent (a strip that winds, a closed loop, a saddle). */
+function splitByExtent(T, tris) {
+  const ext = [0, 1, 2].map((k) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const t of tris) {
+      const v = T.wpos[T.W[t * 3] * 3 + k];
+      lo = Math.min(lo, v);
+      hi = Math.max(hi, v);
+    }
+    return [hi - lo, (lo + hi) / 2, k];
+  }).sort((a, b) => b[0] - a[0])[0];
+  const half = (t) => T.wpos[T.W[t * 3] * 3 + ext[2]] < ext[1];
+  return [...components(T, tris.filter(half), { smooth: false }), ...components(T, tris.filter((t) => !half(t)), { smooth: false })];
 }
 
 /** Flatten a region, splitting it until every piece unrolls with little stretch. */
@@ -463,13 +534,25 @@ function flattenRegion(T, tris, depth, out, minArea) {
     const f = new Set(qa.flipped);
     const rest = tris.filter((t) => !f.has(t));
     if (!rest.length || rest.length === tris.length) return false;
-    for (const piece of [...components(T, rest, { smooth: false }), ...components(T, qa.flipped, { smooth: false })]) flattenRegion(T, piece, MAX_DEPTH + 1, out, minArea);
+    // the rest keeps being split normally; the folded scraps are final
+    for (const piece of components(T, rest, { smooth: false })) flattenRegion(T, piece, Math.max(depth + 1, MAX_DEPTH - 1), out, minArea);
+    for (const piece of components(T, qa.flipped, { smooth: false })) flattenRegion(T, piece, MAX_DEPTH + 1, out, minArea);
     return true;
   };
   const folded = qa.fold > 0.01;
-  if (L && !folded && (qa.bad < 0.06 || depth >= MAX_DEPTH || area < minArea * 2 || tris.length < 12)) {
+  if (L && !folded && (qa.bad < BAD_OK || depth >= MAX_DEPTH || area < minArea * 2 || tris.length < 12)) {
     out.push({ tris, L, scale: qa.scale, bad: qa.bad });
     return;
+  }
+  // Most of it folds over: a ring or a tube (the tub around the cockpit opening). Cut it in half rather than
+  // peeling, which would leave the whole region in scraps.
+  // (Only regions that face mostly one way: tubes and wing sections are cut at their edges by the normal split.)
+  if (qa.fold > 0.8 && depth <= MAX_DEPTH && tris.length >= 12 && facesOneWay(T, tris) > 0.6) {
+    const halves = mergeSmall(T, splitByExtent(T, tris), Math.max(minArea * 0.5, area * 0.04));
+    if (halves.length >= 2) {
+      for (const p of halves) flattenRegion(T, p, depth + 1, out, minArea);
+      return;
+    }
   }
   if (folded && (depth >= MAX_DEPTH || tris.length < 12)) {
     if (depth <= MAX_DEPTH && peel()) return;
@@ -478,6 +561,8 @@ function flattenRegion(T, tris, depth, out, minArea) {
   }
   let parts = splitByNormals(T, tris);
   parts = mergeSmall(T, parts, Math.max(minArea, area * 0.04));
+  // the normals gave no usable cut (one direction, or only slivers): halve it along its length instead
+  if (parts.length < 2 && !folded) parts = mergeSmall(T, splitByExtent(T, tris), Math.max(minArea * 0.5, area * 0.04));
   if (parts.length < 2) {
     if (folded && depth <= MAX_DEPTH && peel()) return;
     if (L) out.push({ tris, L, scale: qa.scale, bad: qa.bad });
