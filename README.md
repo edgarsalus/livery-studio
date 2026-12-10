@@ -3,6 +3,21 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.4.1 (big projects)
+
+Projects with many layers use far less memory, and switching to Sharp (4096 px) no longer runs out of
+memory. The preview is unchanged (pixel-for-pixel the same as 1.4.0, checked at 2048 and 4096 px).
+
+- **Logos, patterns and stripes are redrawn on demand**: these layers are rebuilt from their settings, so
+  only recently used ones keep a full-size texture (up to 1 GB); the rest are redrawn when needed.
+- **Image copies freed after upload**: decoded logo and art images are released from RAM once they are on
+  the graphics card, and re-decoded from the project file only when something needs the pixels.
+- **Sharp switch without resampling**: changing texture sharpness only resamples hand-painted layers;
+  everything else is redrawn at the new size when shown.
+- **Opening a project decodes art at the size it was imported at** (not always 4096 px), and does not draw
+  every layer up front.
+- **Fixed a leak**: images from the previous project were never freed on New/Open.
+
 ## New in 1.4 (speed)
 
 Faster loading and painting, with exactly the same preview: every change below gives bit-for-bit the same

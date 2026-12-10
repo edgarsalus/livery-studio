@@ -79,6 +79,13 @@ export class PaintEngine {
     this.finalDirty = true;
     this.finalRects = []; // atlas rectangles to redo while a brush stroke is in progress
     this.partialUpdates = true; // false: always redo the whole atlas (same result, slower)
+    // Rasters of decal, pattern and stripe layers are only a cache of what their settings draw: at most
+    // rasterBudget bytes of them stay on the GPU (least recently used are dropped and redrawn when needed).
+    // Paint layers always keep their raster.
+    this.rasterBudget = 1024 * 1024 * 1024;
+    this.rasterUse = new Map(); // layer -> last use counter
+    this.rasterTick = 0;
+    this.rendering = null;
     this.listeners = new Set();
     this.sceneSize = 3;
     // Cockpit opening (driver's hole): shown in plain base paint. Shared by the final composite and the coverage check.
@@ -617,12 +624,77 @@ export class PaintEngine {
 
   newLayer(props) {
     const id = `L${Date.now().toString(36)}${(layerCounter++).toString(36)}`;
-    const rt = makeTarget(this.size);
-    this.gpu.clear(rt);
     const layer = { name: 'Layer', type: 'paint', visible: true, opacity: 1, finish: 'gloss', locked: false, clip: false, ...props };
     layer.id = props && props.id ? props.id : id;
-    layer.rt = rt;
+    // layer.rt: the layer's texture-atlas raster. Decal/pattern/stripe rasters are drawn on first use (see raster()).
+    Object.defineProperty(layer, '_rt', { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(layer, 'rt', { get: () => this.raster(layer), set: (v) => (layer._rt = v), enumerable: false, configurable: true });
+    if (!this.isProcedural(layer)) layer.rt; // paint layers: allocate (cleared) now
     return layer;
+  }
+
+  /** Decal, pattern and stripe layers: their raster can always be redrawn from their settings. */
+  isProcedural(L) {
+    return L.type === 'decal' || L.type === 'pattern' || L.type === 'stripe';
+  }
+
+  /** The layer's raster; draws a procedural layer's raster when it isn't cached. */
+  raster(L) {
+    if (!L._rt) {
+      L._rt = makeTarget(this.size);
+      if (this.isProcedural(L) && this.rendering !== L) {
+        // Same pixels as before it was dropped, so caches built from it stay valid.
+        const cd = this.cacheDirty;
+        const fd = this.finalDirty;
+        this.drawProcedural(L);
+        this.cacheDirty = cd;
+        this.finalDirty = fd;
+      } else this.gpu.clear(L._rt);
+    }
+    if (this.isProcedural(L)) this.touchRaster(L);
+    else this.rasterUse.delete(L);
+    return L._rt;
+  }
+
+  drawProcedural(L) {
+    if (L.type === 'decal') this.renderDecal(L);
+    else if (L.type === 'pattern') this.renderPattern(L);
+    else if (L.type === 'stripe') this.renderStripe(L);
+  }
+
+  /** Mark a procedural raster as just used and drop the least recently used ones beyond the budget. */
+  touchRaster(L) {
+    this.rasterUse.set(L, ++this.rasterTick);
+    const each = this.size * this.size * 4;
+    const keep = Math.max(4, Math.floor(this.rasterBudget / each));
+    if (this.rasterUse.size <= keep) return;
+    const protect = new Set([this.active, this.rendering, L]);
+    const a = this.active;
+    if (a && a.clip) protect.add(this.clipBase(a));
+    const order = [...this.rasterUse].sort((x, y) => x[1] - y[1]);
+    for (const [M] of order) {
+      if (this.rasterUse.size <= keep) break;
+      if (protect.has(M) || this.rasterUse.get(M) >= this.rasterTick - 2) continue;
+      this.dropRaster(M);
+    }
+  }
+
+  /** Free a layer's raster (a procedural one is redrawn when next needed). */
+  dropRaster(L) {
+    if (L._rt) L._rt.dispose();
+    L._rt = null;
+    this.rasterUse.delete(L);
+  }
+
+  /** Run a procedural render of L (re-entrancy guard so its raster isn't drawn twice). */
+  asRendering(L, fn) {
+    const prev = this.rendering;
+    this.rendering = L;
+    try {
+      return fn();
+    } finally {
+      this.rendering = prev;
+    }
   }
 
   addLayer(layer, index = null, { select = true, undoable = true } = {}) {
@@ -661,7 +733,7 @@ export class PaintEngine {
         dispose: () => {},
       });
     }
-    if (dispose) layer.rt.dispose();
+    if (dispose) this.dropRaster(layer);
     this.layersChanged();
   }
 
@@ -680,7 +752,7 @@ export class PaintEngine {
       stripe: layer.stripe ? JSON.parse(JSON.stringify(layer.stripe)) : undefined,
       clip: layer.clip,
     });
-    this.copyInto(layer.rt.texture, copy.rt);
+    if (!this.isProcedural(copy)) this.copyInto(layer.rt.texture, copy.rt);
     this.addLayer(copy, this.layers.indexOf(layer) + 1);
     return copy;
   }
@@ -1051,6 +1123,10 @@ export class PaintEngine {
   }
 
   renderSheetDecal(layer) {
+    return this.asRendering(layer, () => this.renderSheetDecalNow(layer));
+  }
+
+  renderSheetDecalNow(layer) {
     const d = layer.decal;
     const sh = this.sheetOf(d);
     if (!sh) {
@@ -1140,6 +1216,10 @@ export class PaintEngine {
   }
 
   renderDecal(layer) {
+    return this.asRendering(layer, () => this.renderDecalNow(layer));
+  }
+
+  renderDecalNow(layer) {
     if (!layer.decal || !layer.imageTex) return;
     if (layer.decal.sheet) {
       this.renderSheetDecal(layer);
@@ -1300,7 +1380,9 @@ export class PaintEngine {
     if (layer.type !== 'decal' && layer.type !== 'pattern' && layer.type !== 'stripe') return;
     const prev = { type: layer.type, decal: layer.decal, kind: layer.kind, pattern: layer.pattern, stripe: layer.stripe };
     const apply = (s) => {
+      layer.rt; // make sure the raster exists before it becomes the paint
       Object.assign(layer, s);
+      layer.rt; // keeps (paint) or re-registers (procedural) it
       this.layersChanged();
     };
     const next = { type: 'paint', decal: null, kind: undefined, pattern: null, stripe: null };
@@ -1351,6 +1433,10 @@ export class PaintEngine {
   }
 
   renderPattern(layer) {
+    return this.asRendering(layer, () => this.renderPatternNow(layer));
+  }
+
+  renderPatternNow(layer) {
     const P = layer.pattern;
     if (!P) return;
     const def = PATTERNS.find((p) => p.id === P.type) || PATTERNS[0];
@@ -1419,6 +1505,10 @@ export class PaintEngine {
   }
 
   renderStripe(layer) {
+    return this.asRendering(layer, () => this.renderStripeNow(layer));
+  }
+
+  renderStripeNow(layer) {
     const St = layer.stripe;
     if (!St) return;
     const u = this.mats.stripe.uniforms;
@@ -1476,16 +1566,14 @@ export class PaintEngine {
   }
 
   /** Re-render all procedural layers (after the model or atlas changed). */
+  /** The car or layout changed: drop every decal/pattern/stripe raster; each is redrawn when next needed. */
   rerenderProcedural() {
-    for (const c of this.concepts) {
-      const layers = c === this.concepts[this.conceptIndex] ? this.layers : c.layers;
-      for (const L of layers) {
-        if (L.type === 'decal') this.renderDecal(L);
-        if (L.type === 'pattern') this.renderPattern(L);
-        if (L.type === 'stripe') this.renderStripe(L);
-      }
-    }
+    this.stashConcept();
+    for (const c of this.concepts) for (const L of c.layers) if (this.isProcedural(L)) this.dropRaster(L);
+    this.cacheDirty = true;
+    this.finalDirty = true;
   }
+
 
   // ---------- colour schemes ----------
   /** Map scheme colours from -> to on every layer and the base. Undoable as one step. */
@@ -1602,7 +1690,7 @@ export class PaintEngine {
       c.plan = this.concept.plan || null;
       c.layers = this.layers.map((L) => {
         const copy = this.newLayer({ ...L, id: undefined, rt: undefined, decal: L.decal ? cloneDecal(L.decal) : undefined, pattern: L.pattern ? { ...L.pattern } : undefined, stripe: L.stripe ? JSON.parse(JSON.stringify(L.stripe)) : undefined, text: L.text ? { ...L.text } : undefined });
-        this.copyInto(L.rt.texture, copy.rt);
+        if (!this.isProcedural(L)) this.copyInto(L.rt.texture, copy.rt); // procedural ones draw themselves
         return copy;
       });
       const ai = this.layers.indexOf(this.active);
@@ -1618,7 +1706,7 @@ export class PaintEngine {
     if (this.concepts.length <= 1) return;
     this.stashConcept();
     const [c] = this.concepts.splice(index, 1);
-    for (const L of c.layers) L.rt.dispose();
+    for (const L of c.layers) this.dropRaster(L);
     for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
     const next = Math.min(index, this.concepts.length - 1);
     this.conceptIndex = -1;
@@ -1691,37 +1779,36 @@ export class PaintEngine {
 
   rebuildCaches() {
     const activeIdx = this.layers.indexOf(this.active);
-    const b = this.mats.blend;
-    const solid = this.mats.solid;
     const below = activeIdx < 0 ? [] : this.layers.slice(0, activeIdx);
     const above = activeIdx < 0 ? this.layers : this.layers.slice(activeIdx + 1);
-    for (const mode of [0, 1, 2]) {
-      const baseV = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
-      solid.uniforms.color.value.set(baseV.x, baseV.y, baseV.z, 1);
-      let acc = this.chainA;
-      let other = this.chainB;
-      this.gpu.run(solid, acc);
-      for (const L of below) {
-        if (!this.layerShown(L)) continue;
-        this.blendStep(b, acc, other, L, false, mode);
-        [acc, other] = [other, acc];
+    // All three maps (colour, finish, effects) advance together layer by layer, so each layer's raster is
+    // needed once per rebuild (a dropped decal raster is redrawn once, not three times).
+    const scratch = [this.chainA, this.chainB, this.tmpRT];
+    const chain = (layers, finals, premul, initColor) => {
+      const acc = finals.slice();
+      const other = scratch.slice();
+      for (const mode of [0, 1, 2]) {
+        const c = initColor(mode);
+        this.mats.solid.uniforms.color.value.set(c[0], c[1], c[2], c[3]);
+        this.gpu.run(this.mats.solid, acc[mode]);
       }
-      this.copyInto(acc.texture, [this.belowC, this.belowO, this.belowF][mode]);
-      solid.uniforms.color.value.set(0, 0, 0, 0);
-      acc = this.chainA;
-      other = this.chainB;
-      this.gpu.run(solid, acc);
-      for (const L of above) {
+      for (const L of layers) {
         if (!this.layerShown(L)) continue;
-        this.blendStep(b, acc, other, L, true, mode);
-        [acc, other] = [other, acc];
+        for (const mode of [0, 1, 2]) {
+          this.blendStep(this.mats.blend, acc[mode], other[mode], L, premul, mode);
+          [acc[mode], other[mode]] = [other[mode], acc[mode]];
+        }
       }
-      this.copyInto(acc.texture, [this.aboveC, this.aboveO, this.aboveF][mode]);
-    }
+      for (const mode of [0, 1, 2]) if (acc[mode] !== finals[mode]) this.copyInto(acc[mode].texture, finals[mode]);
+    };
+    chain(below, [this.belowC, this.belowO, this.belowF], false, (mode) => {
+      const v = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
+      return [v.x, v.y, v.z, 1];
+    });
+    chain(above, [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0]);
     this.cacheDirty = false;
     this.finalDirty = true;
   }
-
   layerShown(L) {
     if (!L.visible || L.opacity <= 0) return false;
     const base = this.clipBase(L);
@@ -1881,6 +1968,11 @@ export class PaintEngine {
     this.stashConcept();
     const all = this.concepts.flatMap((c) => c.layers);
     for (const L of all) {
+      // Decals, patterns and stripes are redrawn at the new size from their settings when needed.
+      if (this.isProcedural(L)) {
+        this.dropRaster(L);
+        continue;
+      }
       const rt = makeTarget(newSize);
       this.mats.transfer.uniforms.src.value = L.rt.texture;
       this.gpu.renderScene(scene, this.gpu.camera, rt, 0x000000, 0);
@@ -1892,10 +1984,17 @@ export class PaintEngine {
 
   disposeLayers() {
     this.stashConcept();
+    const images = new Set();
     for (const c of this.concepts) {
-      for (const L of c.layers) L.rt.dispose();
+      for (const L of c.layers) {
+        this.dropRaster(L);
+        if (L.imageTex) images.add(L.imageTex);
+      }
       for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
     }
+    // Decal images belong to this project only (they used to stay on the GPU after New / Open).
+    for (const t of images) t.dispose();
+    this.rasterUse.clear();
     this.concepts = [this.makeConcept('Concept A')];
     this.conceptIndex = 0;
     this.layers = [];

@@ -299,7 +299,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.4.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.4.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -542,6 +542,18 @@ class App {
     this.renderConcepts();
     this.renderScheme();
     this.syncBase();
+  }
+
+  /**
+   * Decode size for an SVG saved before 1.4.1 (which didn't record it): what the AI plan import used when it made
+   * the layer (2.5x the sheet's texel size for sheet art), else the old fixed sizes.
+   */
+  legacySvgSize(m, sheets, atlasSize) {
+    if (m.kind !== 'art') return 2048;
+    const ref = m.decal && m.decal.sheet;
+    const sh = ref && sheets && (sheets.find((x) => x.id === ref.id) || sheets.find((x) => x.name === ref.name));
+    if (sh && sh.texelsPerMM) return Math.min(4096, Math.max(1024, Math.ceil(Math.max(sh.w, sh.h) * sh.texelsPerMM * 2.5)));
+    return 4096;
   }
 
   get sheets() {
@@ -895,17 +907,15 @@ class App {
           if (m.image && images.has(m.id)) {
             const bytes = images.get(m.id);
             L.image = { name: m.image.name, mime: m.image.mime, bytes };
-            L.imageTex = await textureFromBytes(bytes, m.image.mime, m.kind === 'art' ? 4096 : 2048);
+            L.imageTex = await textureFromBytes(bytes, m.image.mime, m.image.svgSize || this.legacySvgSize(m, sheets || meta.sheets, meta.atlasSize));
           }
           c.layers.push(L);
+          // Decals, patterns and stripes draw themselves when first needed (only paint layers are stored as images).
           if (m.type === 'decal' && m.decal) {
             const d = m.decal;
             L.decal = { ...d, center: new THREE.Vector3(...d.center), dir: new THREE.Vector3(...d.dir), up: new THREE.Vector3(...d.up) };
-            E.renderDecal(L);
-          } else if (m.type === 'pattern') {
-            E.renderPattern(L);
-          } else if (m.type === 'stripe') {
-            E.renderStripe(L);
+          } else if (m.type === 'pattern' || m.type === 'stripe') {
+            // nothing to load
           } else if (layerPngs.has(m.id)) {
             const tex = await pngToLayerTexture(layerPngs.get(m.id));
             E.copyInto(tex, L.rt);

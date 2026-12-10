@@ -4,6 +4,7 @@
 // and the electrical symbol next to the master switch / shutdown buttons (IC.9.1.3, EV.8.10.5).
 import * as THREE from 'three';
 import { firstHit } from '../model/pick.js';
+import { decodeBitmap } from '../io/images.js';
 
 export const RULEBOOK = 'Formula SAE Rules 2027 (V1.0, 1 Sept 2026)';
 
@@ -249,8 +250,13 @@ function copiesOf(L) {
 }
 
 async function bitmapCanvas(L) {
-  const img = L.imageTex && L.imageTex.image;
+  let img = L.imageTex && L.imageTex.image;
   if (!img) return null;
+  if (img.released) {
+    // The texture's CPU copy was freed after upload: decode the layer's file again at the same size.
+    if (!L.image || !L.image.bytes) return null;
+    img = await decodeBitmap(L.image.bytes, L.image.mime, L.imageTex.userData.svgSize || Math.max(img.width, img.height));
+  }
   const cv = document.createElement('canvas');
   cv.width = img.width;
   cv.height = img.height;

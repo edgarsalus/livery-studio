@@ -50,7 +50,7 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
         zip.file(`layers/${L.id}.png`, await pixelsToPng(px, engine.size, engine.size));
       }
       if (L.image) {
-        entry.image = { name: L.image.name, mime: L.image.mime, file: `images/${L.id}` };
+        entry.image = { name: L.image.name, mime: L.image.mime, file: `images/${L.id}`, svgSize: (L.imageTex && L.imageTex.userData.svgSize) || null };
         zip.file(`images/${L.id}`, L.image.bytes);
       }
       cm.layers.push(entry);
