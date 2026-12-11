@@ -53,7 +53,7 @@ async function importedParts(file, quality) {
 function prepare(parts, unitScale = 1) {
   // Same steps as App.setupModel before the unwrap.
   normalizeParts(parts, unitScale);
-  if (recognize && recognize.recognizeParts && !parts.demo) { const r = recognize.recognizeParts(parts); parts = r.parts; console.log("recognition", JSON.stringify(r.report)); }
+  if (recognize && recognize.recognizeParts && !parts.demo) { const r = recognize.recognizeParts(parts); parts = r.parts; parts.closed = r.report.closed; console.log("recognition", JSON.stringify(r.report)); }
   const box = partsBox(parts);
   const carLen = box.getSize(new THREE.Vector3()).length();
   for (const p of parts) {
@@ -97,7 +97,7 @@ function report(label, parts) {
   }
   const sheets = stats.sheets;
   const bad = sheets.reduce((s, sh) => s + (sh.bad || 0) * sh.area, 0) / sheets.reduce((s, sh) => s + sh.area, 0);
-  const ck = detectCockpit ? detectCockpit(parts, box) : null;
+  const ck = parts.closed ? { found: false, note: "closed car: no opening" } : detectCockpit ? detectCockpit(parts, box) : null;
   const panels = computePanels(parts, box);
   console.log(`\n=== ${label}`);
   console.log(`parts ${parts.length}, paintable ${paint.length}: ${paint.map((p) => p.name).join(' | ')}`);

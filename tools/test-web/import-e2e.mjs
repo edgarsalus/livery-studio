@@ -60,7 +60,9 @@ async function probe(label) {
     const app = window.__liveryApp;
     await app.buildPlan(plan, 'new');
     return document.querySelector('#planResult').innerText.slice(0, 1500);
-  }, JSON.stringify({ format: 'livery-plan/5', concepts: EXAMPLES }));
+  }, process.env.PLAN_FILE ? readFileSync(process.env.PLAN_FILE, 'utf8') : JSON.stringify({ format: 'livery-plan/5', concepts: EXAMPLES }));
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => { const app = window.__liveryApp; app.selectTab && app.selectTab('car'); });
   await page.waitForTimeout(1500);
   await page.screenshot({ path: `${out}/${label}-plan.png` });
   r.saved = await page.evaluate(async () => {
@@ -76,9 +78,11 @@ async function probe(label) {
   return r;
 }
 
-await page.evaluate(() => window.__liveryApp.command('demo'));
-await idle();
-await probe('demo');
+if (!process.env.SKIP_DEMO) {
+  await page.evaluate(() => window.__liveryApp.command('demo'));
+  await idle();
+  await probe('demo');
+}
 await page.evaluate(() => { window.__liveryApp.dirty = false; window.__liveryApp.command('import'); });
 await page.waitForFunction(() => /Imported|failed|Error/i.test(document.querySelector('#statusText').textContent), null, { timeout: 900000 });
 await idle();

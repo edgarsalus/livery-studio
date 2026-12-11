@@ -29,8 +29,10 @@ const NAME_ROLES = [
   [/\b(bolt|nut|washer|screw|rivet|dzus|fastener|bracket|clip|insert|pin)\b/i, 'hardware'],
 ];
 
+const GT_ORDER = ['Front bumper', 'Splitter', 'Bonnet', 'Front fender L', 'Front fender R', 'Door L', 'Door R', 'Side skirt L', 'Side skirt R', 'Rear fender L', 'Rear fender R', 'Roof', 'Windscreen', 'Side window L', 'Side window R', 'Rear screen', 'Pillars', 'Mirror L', 'Mirror R', 'Top panel', 'Rear deck', 'Rear bumper', 'Diffuser', 'Underbody', 'Body side L', 'Body side R'];
 const ORDER = ['Nose cone', 'Monocoque', 'Engine cover', 'Body', 'Headrest', 'Driver', 'Front wing main plane', 'Front wing flaps', 'Front wing endplate L', 'Front wing endplate R', 'Front wing inplates', 'Sidepod L', 'Undertray fence L', 'Sidepod R', 'Undertray fence R', 'Floor', 'Rear wing main plane', 'Rear wing flaps', 'Rear wing endplate L', 'Rear wing endplate R', 'Rear wing supports', 'Roll hoop'];
-const UNPAINTED_ORDER = ['Driver', 'Suspension', 'Tyres', 'Rims', 'Small hardware'];
+const UNPAINTED_ORDER = ['Driver', 'Interior', 'Suspension', 'Tyres', 'Rims', 'Small hardware'];
+const UNPAINTED_ROLES = ['tyre', 'rim', 'suspension', 'driver', 'hardware', 'interior'];
 
 // ---------------------------------------------------------------------------------------------- geometry helpers
 
@@ -218,6 +220,87 @@ function mirrorMatch(A, B) {
 
 const sideOf = (z) => (z < 0 ? 'L' : 'R'); // driver's left is -Z
 
+/**
+ * How much of each part can be seen from outside: the car is drawn into depth buffers from 14 directions (the six
+ * axes and the eight diagonals; 1 cm cells) and every cell counts for the part seen first there.
+ * Returns {area: Float64Array (m² seen, summed over the views), top: Float64Array (m² seen from straight above)}.
+ */
+function visibility(parts, total, cell = 0.01) {
+  const n = parts.length;
+  const area = new Float64Array(n);
+  const top = new Float64Array(n);
+  const dirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) dirs.push([x, y, z]);
+  const corners = [];
+  for (const x of [total.min.x, total.max.x]) for (const y of [total.min.y, total.max.y]) for (const z of [total.min.z, total.max.z]) corners.push(new THREE.Vector3(x, y, z));
+  for (const dv of dirs) {
+    const d = new THREE.Vector3(...dv).normalize(); // towards the viewer
+    const helper = Math.abs(d.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+    const u = new THREE.Vector3().crossVectors(helper, d).normalize();
+    const v = new THREE.Vector3().crossVectors(d, u);
+    let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+    for (const c of corners) {
+      u0 = Math.min(u0, c.dot(u)); u1 = Math.max(u1, c.dot(u));
+      v0 = Math.min(v0, c.dot(v)); v1 = Math.max(v1, c.dot(v));
+    }
+    const nu = Math.ceil((u1 - u0) / cell) + 2, nv = Math.ceil((v1 - v0) / cell) + 2;
+    if (nu * nv > 6e6) continue;
+    const depth = new Float32Array(nu * nv).fill(-Infinity);
+    const id = new Int32Array(nu * nv).fill(-1);
+    const P = new Float64Array(9);
+    const put = (x, y, z, pi) => {
+      const c = y * nu + x;
+      if (z > depth[c]) { depth[c] = z; id[c] = pi; }
+    };
+    parts.forEach((p, pi) => {
+      const pos = p.geometry.getAttribute('position').array;
+      const idx = p.geometry.index.array;
+      for (let t = 0; t < idx.length; t += 3) {
+        for (let k = 0; k < 3; k++) {
+          const q = idx[t + k] * 3;
+          const X = pos[q], Y = pos[q + 1], Z = pos[q + 2];
+          P[k * 3] = (X * u.x + Y * u.y + Z * u.z - u0) / cell;
+          P[k * 3 + 1] = (X * v.x + Y * v.y + Z * v.z - v0) / cell;
+          P[k * 3 + 2] = X * d.x + Y * d.y + Z * d.z;
+        }
+        const ax = P[0], ay = P[1], az = P[2], bx = P[3], by = P[4], bz = P[5], cx = P[6], cy = P[7], cz = P[8];
+        const det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+        if (Math.abs(det) < 0.05) {
+          // seen edge-on: draw its edges (a thin plate still hides what is behind it)
+          for (let e = 0; e < 3; e++) {
+            const sx = P[e * 3], sy = P[e * 3 + 1], sz = P[e * 3 + 2];
+            const ex = P[((e + 1) % 3) * 3], ey = P[((e + 1) % 3) * 3 + 1], ez = P[((e + 1) % 3) * 3 + 2];
+            const steps = Math.ceil(Math.hypot(ex - sx, ey - sy) * 2) + 1;
+            for (let k = 0; k <= steps; k++) {
+              const f = k / steps;
+              const x = Math.round(sx + (ex - sx) * f), y = Math.round(sy + (ey - sy) * f);
+              if (x >= 0 && y >= 0 && x < nu && y < nv) put(x, y, sz + (ez - sz) * f, pi);
+            }
+          }
+          continue;
+        }
+        const xa = Math.max(0, Math.floor(Math.min(ax, bx, cx))), xb = Math.min(nu - 1, Math.ceil(Math.max(ax, bx, cx)));
+        const ya = Math.max(0, Math.floor(Math.min(ay, by, cy))), yb = Math.min(nv - 1, Math.ceil(Math.max(ay, by, cy)));
+        for (let y = ya; y <= yb; y++) {
+          for (let x = xa; x <= xb; x++) {
+            const w1 = ((x - ax) * (cy - ay) - (cx - ax) * (y - ay)) / det;
+            const w2 = ((bx - ax) * (y - ay) - (x - ax) * (by - ay)) / det;
+            if (w1 < -0.02 || w2 < -0.02 || w1 + w2 > 1.02) continue;
+            put(x, y, az + w1 * (bz - az) + w2 * (cz - az), pi);
+          }
+        }
+      }
+    });
+    const isTop = dv[0] === 0 && dv[1] === 1 && dv[2] === 0;
+    for (let c = 0; c < id.length; c++) {
+      if (id[c] < 0) continue;
+      area[id[c]] += cell * cell;
+      if (isTop) top[id[c]] += cell * cell;
+    }
+  }
+  return { area, top };
+}
+
 // ---------------------------------------------------------------------------------------------- recognition
 
 /**
@@ -321,6 +404,23 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
   const fa = axle(front);
   const ra = axle(rear);
 
+  // What can be seen from outside, and whether the body covers the wheels (closed GT / touring / prototype car)
+  // or leaves them out in the air (formula / FSAE car).
+  const vis = visibility(parts, total);
+  // Mirror twins are equally visible (the depth buffers can favour one side by a cell or two).
+  twin.forEach((j, i) => {
+    if (j > i) vis.area[i] = vis.area[j] = Math.max(vis.area[i], vis.area[j]);
+  });
+  let closed = false;
+  if (corners.length >= 2) {
+    const seenFromAbove = corners.map((w) => vis.top[w.i] / Math.max(1e-6, info[w.i].size.x * info[w.i].size.z));
+    closed = seenFromAbove.reduce((a, b) => a + b, 0) / seenFromAbove.length < 0.3;
+  } else {
+    // No wheels in the file: closed if one body is nearly as wide as the whole car and roofed over.
+    closed = info.some((m) => m.size.z > 0.85 * (total.max.z - total.min.z) && m.size.x > 0.6 * L && m.box.max.y > 0.7 * H);
+  }
+  report.closed = closed;
+
   // Everything inside a wheel (rim, hub, brake, contact patch) is part of the wheel.
   info.forEach((m, i) => {
     if (role[i] === 'tyre') return;
@@ -356,7 +456,12 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
 
   // Small hardware: bolts, brackets, fittings.
   info.forEach((m, i) => {
-    if (!role[i] && parts.length > 1 && m.size.length() < carDiag * 0.06) role[i] = 'hardware';
+    // (a small part with a fair bit of visible surface, like a mirror or a fin, stays livery space)
+    if (!role[i] && parts.length > 1 && m.size.length() < carDiag * 0.06 && vis.area[i] < 0.006) role[i] = 'hardware';
+  });
+  // Hidden inside the body (seat, pedals, frame, radiator): never seen from outside, so no livery.
+  info.forEach((m, i) => {
+    if (!role[i] && parts.length > 1 && vis.area[i] < Math.max(0.003, 0.02 * m.area)) role[i] = 'interior';
   });
 
   // Main hoop: tall, thin front to back, on the centre line, between the axles.
@@ -366,6 +471,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const ok = m.box.max.y > 0.8 * H && m.size.x < 0.4 && Math.abs(m.centre.z) < 0.04 && m.size.z > 0.25 && m.size.y > 0.5 * H && (!fa || m.centre.x < fa.x) && (!ra || m.centre.x > ra.x);
     if (ok && (hoop < 0 || m.box.max.y > info[hoop].box.max.y)) hoop = i;
   });
+  if (closed) hoop = -1;
   if (hoop >= 0) role[hoop] = 'hoop';
 
   // Main body: the biggest piece of bodywork on the centre line.
@@ -374,6 +480,8 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     if (role[i]) return;
     if (Math.abs(m.centre.z) < 0.05 && m.size.x > 0.35 * L && (body < 0 || m.area > info[body].area)) body = i;
   });
+  // (a closed car's one-piece shell is seen from above over most of the car; a floor pan is not)
+  if (body >= 0 && closed && vis.top[body] < 0.35 * L * (total.max.z - total.min.z)) body = -1;
   if (body >= 0) role[body] = 'body';
 
   // Driver: a helmet-sized round body on the centre line up high, then whatever sits inside the cockpit opening.
@@ -384,10 +492,10 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const mn = Math.min(s.x, s.y, s.z);
     if (Math.abs(m.centre.z) < 0.04 && mn > 0.18 && mx < 0.45 && mx < 1.6 * mn && m.centre.y > 0.45 * H) role[i] = 'driver';
   });
-  const paintFlags = () => parts.map((p, i) => ({ geometry: p.geometry, paintable: !['tyre', 'rim', 'suspension', 'driver', 'hardware'].includes(role[i]) }));
+  const paintFlags = () => parts.map((p, i) => ({ geometry: p.geometry, paintable: !UNPAINTED_ROLES.includes(role[i]) }));
   let cockpit = null;
   try {
-    cockpit = detectCockpit(paintFlags(), total);
+    if (!closed) cockpit = detectCockpit(paintFlags(), total);
   } catch (e) {
     cockpit = null;
   }
@@ -427,8 +535,10 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
   info.forEach((m, i) => {
     if (role[i]) return;
     const frontZone = fa ? m.centre.x > fa.x + fa.r * 0.4 : m.centre.x > total.max.x - 0.25 * L;
-    if (frontZone && m.centre.y < 0.3 * H && m.box.max.y < 0.45 * H) role[i] = 'fwing';
-    else if (behindHoop(m) && m.centre.y > 0.5 * H && (!ra || m.box.min.y > ra.y)) role[i] = 'rwing';
+    // (a closed car has no front wing, and only thin elements up behind the cabin count as its rear wing)
+    const thin = Math.min(m.size.x, m.size.y, m.size.z) < 0.1;
+    if (!closed && frontZone && m.centre.y < 0.3 * H && m.box.max.y < 0.45 * H) role[i] = 'fwing';
+    else if (behindHoop(m) && m.centre.y > 0.5 * H && (!ra || m.box.min.y > ra.y) && (!closed || thin)) role[i] = 'rwing';
   });
   for (const w of ['fwing', 'rwing']) {
     const ids = info.map((m, i) => i).filter((i) => role[i] === w);
@@ -449,8 +559,110 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
   info.forEach((m, i) => {
     if (role[i]) return;
     const between = (!fa || m.centre.x < fa.x + (fa ? fa.r : 0)) && (!ra || m.centre.x > ra.x);
-    if (between && Math.abs(m.centre.z) > 0.12 && m.centre.y < 0.4 * H && m.size.x > 0.25 * L) role[i] = 'sidepod';
+    if (!closed && between && Math.abs(m.centre.z) > 0.12 && m.centre.y < 0.4 * H && m.size.x > 0.25 * L) role[i] = 'sidepod';
   });
+
+  // Closed cars: name the panels by where they sit and which way they face.
+  let shellSplit = null; // one-piece closed shell: triangle lists per panel name
+  if (closed) {
+    const halfW = (total.max.z - total.min.z) / 2;
+    const centre = new THREE.Vector3(midX, 0.45 * H, 0);
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3(), mid = new THREE.Vector3();
+    /** Outward normal (unnormalised, length = 2 x area) and centroid of triangle t of geometry g. */
+    const tri = (g, t, N, C) => {
+      const pos = g.getAttribute('position');
+      const idx = g.index.array;
+      a.fromBufferAttribute(pos, idx[t * 3]); b.fromBufferAttribute(pos, idx[t * 3 + 1]); c.fromBufferAttribute(pos, idx[t * 3 + 2]);
+      N.subVectors(b, a).cross(n.subVectors(c, a));
+      C.copy(a).add(b).add(c).divideScalar(3);
+      mid.copy(C).sub(centre);
+      mid.x *= 0.4; // the car is long: judge "outward" mostly sideways and up
+      if (N.dot(mid) < 0) N.negate();
+    };
+    // Beltline: top of the body sides (the greenhouse above it is narrower).
+    let belt = 0;
+    {
+      const N = new THREE.Vector3(), C = new THREE.Vector3();
+      const big = info.map((m, i) => i).filter((i) => (!role[i] || role[i] === 'body') && info[i].size.length() >= 0.5);
+      const bodyW = Math.max(0.3, ...big.map((i) => Math.max(Math.abs(info[i].box.min.z), Math.abs(info[i].box.max.z))));
+      for (const i of big) {
+        const g = parts[i].geometry;
+        for (let t = 0; t < g.index.count / 3; t++) {
+          tri(g, t, N, C);
+          if (Math.abs(C.z) > 0.9 * bodyW && C.y > belt) belt = C.y;
+        }
+      }
+      if (!(belt > 0.3 * H && belt < 0.85 * H)) belt = 0.65 * H;
+    }
+    const nameAt = (C, N, m) => {
+      const sided = Math.abs(C.z) > 0.12;
+      const S = (name) => (sided ? `${name} ${C.z < 0 ? 'L' : 'R'}` : name);
+      const front = fa ? C.x > fa.x + 0.6 * fa.r : C.x > midX + 0.35 * L;
+      const rear = ra ? C.x < ra.x - 0.6 * ra.r : C.x < midX - 0.35 * L;
+      if (m) {
+        // whole bodies: small add-ons
+        if (m.size.length() < 0.5 && sided && Math.abs(C.z) > 0.75 * halfW && C.y > belt - 0.15) return S('Mirror');
+        if (front && m.size.y < 0.06 && m.box.min.y < 0.25 * H) return 'Splitter';
+        if (rear && m.box.max.y < 0.35 * H && (N.y < -0.2 || m.size.y < 0.3) && C.y < 0.25 * H) return 'Diffuser';
+      }
+      if (N.y < -0.6) return 'Underbody';
+      if (C.y > belt + 0.04 && (!m || m.box.min.y > belt - 0.12)) {
+        if (N.x > 0.3) return 'Windscreen';
+        if (N.x < -0.3) return 'Rear screen';
+        if (N.y > 0.75) return 'Roof';
+        if (Math.abs(N.z) > 0.5) return S('Side window');
+        return 'Pillars';
+      }
+      if (front && (N.x > 0.3 || C.y < 0.45 * H) && N.y < 0.6) return 'Front bumper';
+      if (rear && (N.x < -0.3 || C.y < 0.45 * H) && N.y < 0.6) return 'Rear bumper';
+      if (N.y > 0.55) return C.x > midX + 0.12 * L ? 'Bonnet' : C.x < midX - 0.12 * L ? 'Rear deck' : 'Top panel';
+      if (Math.abs(N.z) > 0.4) {
+        if (fa && Math.abs(C.x - fa.x) < 1.7 * fa.r) return S('Front fender');
+        if (ra && Math.abs(C.x - ra.x) < 1.7 * ra.r) return S('Rear fender');
+        return S(C.y < 0.3 * H ? 'Side skirt' : 'Door');
+      }
+      return m ? null : C.y > belt ? 'Pillars' : S('Body side');
+    };
+    const N = new THREE.Vector3(), C = new THREE.Vector3(), Nsum = new THREE.Vector3();
+    info.forEach((m, i) => {
+      const g = parts[i].geometry;
+      const nTri = g.index.count / 3;
+      // A one-piece shell, or any big piece that faces many ways (a whole greenhouse): name it face by face.
+      let spread = false;
+      if (!role[i] && m.size.x > 0.45 * L) {
+        let A = 0;
+        Nsum.set(0, 0, 0);
+        for (let t = 0; t < nTri; t++) {
+          tri(g, t, N, C);
+          A += N.length();
+          Nsum.add(N);
+        }
+        spread = Nsum.length() < 0.8 * A;
+      }
+      if (role[i] === 'body' || spread) {
+        // One-piece shell: cut it into panels face by face.
+        const groups = new Map();
+        for (let t = 0; t < nTri; t++) {
+          tri(g, t, N, C);
+          const name = nameAt(C, N.normalize(), null);
+          if (!groups.has(name)) groups.set(name, []);
+          groups.get(name).push(t);
+        }
+        shellSplit = shellSplit || new Map();
+        shellSplit.set(i, groups);
+        if (!role[i]) role[i] = 'shell';
+        return;
+      }
+      if (role[i]) return;
+      Nsum.set(0, 0, 0);
+      for (let t = 0; t < nTri; t++) {
+        tri(g, t, N, C);
+        Nsum.add(N);
+      }
+      const name = nameAt(m.centre, Nsum.normalize(), m);
+      if (name) role[i] = `gt:${name}`;
+    });
+  }
 
   // 4. Build the final parts.
   const groups = new Map(); // name -> {geos, paintable, cad: []}
@@ -461,7 +673,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     G.geos.push(geometry);
     if (cad) G.cad.add(cad);
   };
-  const NAMED = { tyre: 'Tyres', rim: 'Rims', suspension: 'Suspension', driver: 'Driver', hardware: 'Small hardware', hoop: 'Roll hoop', headrest: 'Headrest', 'fwing-main': 'Front wing main plane', 'fwing-flap': 'Front wing flaps', 'fwing-in': 'Front wing inplates', 'rwing-main': 'Rear wing main plane', 'rwing-flap': 'Rear wing flaps', 'rwing-in': 'Rear wing supports' };
+  const NAMED = { interior: 'Interior', tyre: 'Tyres', rim: 'Rims', suspension: 'Suspension', driver: 'Driver', hardware: 'Small hardware', hoop: 'Roll hoop', headrest: 'Headrest', 'fwing-main': 'Front wing main plane', 'fwing-flap': 'Front wing flaps', 'fwing-in': 'Front wing inplates', 'rwing-main': 'Rear wing main plane', 'rwing-flap': 'Rear wing flaps', 'rwing-in': 'Rear wing supports' };
   const keepName = (i) => {
     const n = String(parts[i].cadName || '').trim();
     if (!n || GENERIC.test(n)) return null;
@@ -474,10 +686,21 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const m = info[i];
     const g = p.geometry;
     const cad = p.cadName;
-    if (NAMED[r]) return add(NAMED[r], g, !['tyre', 'rim', 'suspension', 'driver', 'hardware'].includes(r), cad, p.color);
+    if (NAMED[r]) return add(NAMED[r], g, !UNPAINTED_ROLES.includes(r), cad, p.color);
+    if (r && r.startsWith('gt:')) return add(r.slice(3), g, true, cad, p.color);
     if (r === 'fwing-end' || r === 'rwing-end') return add(`${r === 'fwing-end' ? 'Front' : 'Rear'} wing endplate ${sideOf(m.centre.z)}`, g, true, cad, p.color);
+    if (r === 'shell') {
+      for (const [name, tris] of shellSplit.get(i)) add(name, subset(g, tris), true, cad, p.color);
+      return;
+    }
     if (r === 'body') {
       // Nose cone ahead of the front wheels, monocoque up to the main hoop, engine cover behind it.
+      if (closed) {
+        const groups = shellSplit && shellSplit.get(i);
+        if (!groups) return add('Body', g, true, cad, p.color);
+        for (const [name, tris] of groups) add(name, subset(g, tris), true, cad, p.color);
+        return;
+      }
       const noseCut = front.length ? Math.max(...front.map((w) => w.x + w.r)) - 0.025 : null;
       const hoopCut = hoopBox ? hoopBox.max.x - 0.02 : null;
       let rest = g;
@@ -573,6 +796,8 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
   const rank = (n) => {
     const a = ORDER.indexOf(n);
     if (a >= 0) return a;
+    const g = GT_ORDER.indexOf(n);
+    if (g >= 0) return 100 + g;
     const b = UNPAINTED_ORDER.indexOf(n);
     return b >= 0 ? 1000 + b : 500;
   };
@@ -583,7 +808,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     p.geometry.computeBoundingBox();
     p.geometry.computeBoundingSphere();
   }
-  report.recognised = out.filter((p) => ORDER.includes(p.name) || UNPAINTED_ORDER.includes(p.name)).map((p) => p.name);
+  report.recognised = out.filter((p) => ORDER.includes(p.name) || GT_ORDER.includes(p.name) || UNPAINTED_ORDER.includes(p.name)).map((p) => p.name);
   report.unpainted = out.filter((p) => !p.paintable).length;
   return { parts: out, report };
 }

@@ -510,6 +510,7 @@ class App {
     this.recognition = null;
     if (opts.prepared) {
       this.stats = opts.prepared;
+      this.recognition = this.stats.recognition || null;
     } else {
       normalizeParts(parts, unitScale);
       if (opts.recognize) {
@@ -533,12 +534,14 @@ class App {
       }
       const busy = (t) => ($('#busyText').textContent = t);
       this.stats = await unwrapPartsParallel(parts, size, busy);
+      if (this.recognition) this.stats.recognition = this.recognition;
       if (opts.cacheKey) putPrepared(opts.cacheKey, parts, this.stats);
     }
     this.parts = parts;
     this.sourceName = sourceName;
     this.projectPath = null;
-    this.cockpit = null; // found again on the new car
+    // Found again on the new car; a closed car (GT, touring) has no driver's opening to keep clear.
+    this.cockpit = this.recognition && this.recognition.closed ? { found: false, clear: true, centre: [0, 0], half: [0.2, 0.2], rim: 99 } : null;
     this.engine.disposeLayers();
     if (this.engine.size !== size) {
       this.engine.allocAtlas(size);
@@ -2572,7 +2575,7 @@ class App {
         for (let x = box.max.x - size.x * 0.25; x > box.min.x + size.x * 0.25; x -= 0.04) {
           for (let y = box.min.y + size.y * 0.15; y < box.min.y + size.y * 0.6; y += 0.03) {
             const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             const flat = flatShare(this.viewport, place, dims);
             if (flat > 0.9) out.push({ place, score: flat + y * 0.2 - Math.abs(x - (box.min.x + box.max.x) / 2) * 0.1 });
@@ -2641,7 +2644,7 @@ class App {
         for (let x = box.min.x + size.x * 0.15; x < box.max.x - size.x * 0.3; x += 0.04) {
           for (let y = box.min.y + size.y * 0.12; y < box.min.y + size.y * 0.5; y += 0.03) {
             const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             // Keep clear of numbers and logos already on this side.
             const clash = avoid.some((L) => Math.abs(L.decal.center.x - x) < (L.decal.width + width) / 2 + 0.03 && Math.abs(L.decal.center.y - y) < (L.decal.width * L.decal.aspect + imgH) / 2 + 0.03);
@@ -2696,7 +2699,7 @@ class App {
       for (let y = box.max.y; y > box.min.y; y -= 0.02) {
         const ray = new THREE.Raycaster(new THREE.Vector3(hx + dx, y, sz * (box.max.z + 1)), new THREE.Vector3(0, 0, -sz));
         const hit = firstHit(ray, this.viewport.paintMeshes);
-        if (!hit || !/monocoque|engine|sidepod|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+        if (!hit || !/monocoque|engine|sidepod|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
         const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
         if (Math.abs(n.z) < 0.5) continue;
         const L = this.engine.addDecalLayer({ name: `Electrical symbol (${side})`, image: { name: 'electrical-symbol.svg', mime, bytes }, imageTex, center: hit.point.clone().add(new THREE.Vector3(0, -0.06, 0)), dir: new THREE.Vector3(0, 0, -sz), up: new THREE.Vector3(0, 1, 0), width: 0.1, kind: 'image' });
@@ -3184,34 +3187,88 @@ class App {
   }
 
   renderLayers() {
+    // Patch the list in place: only rows whose content changed are rewritten (big projects have many layers).
     const ul = $('#layerList');
-    ul.innerHTML = '';
     const layers = [...this.engine.layers].reverse();
-    if (!layers.length) ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
-    for (const L of layers) {
-      const li = document.createElement('li');
-      if (L.id === this.engine.activeId) li.classList.add('sel');
-      const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
-      li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
-      li.onclick = () => this.engine.selectLayer(L.id);
-      li.querySelector('.eye').onclick = (e) => {
-        e.stopPropagation();
-        this.engine.setLayerProps(L, { visible: !L.visible });
-      };
-      li.querySelector('.name').ondblclick = (e) => {
-        e.stopPropagation();
-        this.inlineRename(e.target, L.name, (v) => (v !== L.name ? this.engine.setLayerProps(L, { name: v }) : this.renderLayers()));
-      };
-      ul.appendChild(li);
+    if (!this.layerRows) this.layerRows = new Map();
+    const rows = this.layerRows;
+    if (!layers.length) {
+      rows.clear();
+      ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
+    } else {
+      const empty = ul.querySelector('.empty');
+      if (empty) empty.remove();
+      const live = new Set();
+      layers.forEach((L, i) => {
+        live.add(L.id);
+        let li = rows.get(L.id);
+        if (!li) {
+          li = document.createElement('li');
+          li.onclick = () => this.engine.selectLayer(li.layer.id);
+          rows.set(L.id, li);
+        }
+        li.layer = L;
+        li.classList.toggle('sel', L.id === this.engine.activeId);
+        const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
+        const sig = `${L.visible}|${L.clip}|${kind}|${L.locked}|${L.name}`;
+        if (li.sig !== sig) {
+          li.sig = sig;
+          li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
+          li.querySelector('.eye').onclick = (e) => {
+            e.stopPropagation();
+            this.engine.setLayerProps(li.layer, { visible: !li.layer.visible });
+          };
+          li.querySelector('.name').ondblclick = (e) => {
+            e.stopPropagation();
+            const M = li.layer;
+            this.inlineRename(e.target, M.name, (v) => (v !== M.name ? this.engine.setLayerProps(M, { name: v }) : ((li.sig = null), this.renderLayers())));
+          };
+        }
+        if (ul.children[i] !== li) ul.insertBefore(li, ul.children[i] || null);
+      });
+      for (const [id, li] of rows) if (!live.has(id)) { li.remove(); rows.delete(id); }
     }
-    this.renderLayerProps();
+    // While a slider or colour picker in the layer panel is being dragged, the panel already shows the value:
+    // rebuilding it would cost a full panel per frame (and lose the drag). It is refreshed when the drag ends.
+    if (this.propsLive()) this.propsStale = true;
+    else this.renderLayerProps();
     this.updateModeUi();
+  }
+
+  propsLive() {
+    const box = $('#layerProps');
+    if (!this.propsHooked) {
+      this.propsHooked = true;
+      box.addEventListener('pointerdown', () => (this.propsDrag = true));
+      const end = () => {
+        if (!this.propsDrag) return;
+        this.propsDrag = false;
+        if (this.propsStale) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      };
+      window.addEventListener('pointerup', end);
+      window.addEventListener('pointercancel', end);
+      box.addEventListener('focusout', () => {
+        if (this.propsStale && !this.propsDrag) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      });
+    }
+    const a = document.activeElement;
+    const inBox = a && box.contains(a);
+    if (this.propsDrag && inBox) return true;
+    return !!(inBox && a.type === 'color' && this.engine.active && box.dataset.layer === this.engine.active.id);
   }
 
   renderLayerProps() {
     const box = $('#layerProps');
     const L = this.engine.active;
     box.innerHTML = '';
+    box.dataset.layer = L ? L.id : '';
+    this.propsStale = false;
     if (!L) {
       box.innerHTML = '<span class="muted full">Select a layer.</span>';
       return;
@@ -3261,9 +3318,9 @@ class App {
     row('Lock', check(L.locked, (v) => this.engine.setLayerProps(L, { locked: v }), ' Locked'));
 
     // Vector artwork stays editable: its colours, and the shapes themselves in the sheet editor.
-    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? new TextDecoder().decode(L.image.bytes) : null;
+    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? svgInfo(L.image.bytes).text : null;
     if (svgText) {
-      const cols = svgColors(svgText);
+      const cols = svgInfo(L.image.bytes).colors;
       if (cols.length) {
         const chips = document.createElement('div');
         chips.className = 'color-chips';
@@ -3876,4 +3933,16 @@ try {
 } catch (err) {
   console.error(err);
   document.body.innerHTML = `<div style="padding:40px;color:#fff;font-family:sans-serif"><h2>Livery Studio could not start</h2><p>${escapeHtml(err.message || err)}</p><p>A GPU with WebGL 2 support is required.</p></div>`;
+}
+
+/** Decoded SVG text and its colours, cached per image (the layer panel is rebuilt often). */
+const svgInfoCache = new WeakMap();
+function svgInfo(bytes) {
+  let v = svgInfoCache.get(bytes);
+  if (!v) {
+    const text = new TextDecoder().decode(bytes);
+    v = { text, colors: svgColors(text) };
+    svgInfoCache.set(bytes, v);
+  }
+  return v;
 }
