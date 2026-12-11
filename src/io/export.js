@@ -1,6 +1,5 @@
 // Export: GLB for Blender (base colour, clear coat / roughness / metal, iridescence), texture PNGs.
 import * as THREE from 'three';
-import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { pixelsToPng } from './images.js';
 
 function pixelsCanvas(pixels, size) {
@@ -73,6 +72,7 @@ export async function exportGlb(parts, engine, { includeHidden = false, textures
   }
   const scene = new THREE.Scene();
   scene.add(root);
+  const { GLTFExporter } = await import('three/examples/jsm/exporters/GLTFExporter.js'); // loaded on first export
   const result = await new GLTFExporter().parseAsync(scene, { binary: true, maxTextureSize: 8192 });
   root.traverse((o) => o.geometry && o.geometry.dispose());
   for (const t of [colorTex, ormTex, fxTex]) t && t.dispose();

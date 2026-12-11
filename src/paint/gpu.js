@@ -49,8 +49,29 @@ export class GpuPass {
     this.scene.add(this.mesh);
   }
 
-  /** Run `material` over every texel of `target`. */
-  run(material, target, { clear = false, clearColor = 0x000000, clearAlpha = 0 } = {}) {
+  /**
+   * Run `material` over every texel of `target`, or only inside `rects` ([x, y, w, h] in target pixels) when given.
+   * With rects, mipmaps are rebuilt once after the last one.
+   */
+  run(material, target, opts = {}) {
+    const rects = opts.rects;
+    if (!rects || !target) return this.runOnce(material, target, opts);
+    const mip = target.texture.generateMipmaps;
+    try {
+      rects.forEach(([x, y, w, h], i) => {
+        target.scissor.set(x, y, w, h);
+        target.scissorTest = true;
+        target.texture.generateMipmaps = mip && i === rects.length - 1;
+        this.runOnce(material, target, opts);
+      });
+    } finally {
+      target.scissorTest = false;
+      target.scissor.set(0, 0, target.width, target.height);
+      target.texture.generateMipmaps = mip;
+    }
+  }
+
+  runOnce(material, target, { clear = false, clearColor = 0x000000, clearAlpha = 0 } = {}) {
     const r = this.renderer;
     const prevTarget = r.getRenderTarget();
     const prevAutoClear = r.autoClear;

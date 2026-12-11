@@ -3,6 +3,111 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.5.1 (faster plan import and painting)
+
+Same preview, less waiting (checked pixel-for-pixel against 1.5.0 on a 68-layer plan):
+
+- **AI plan import up to 8× faster**: the livery is composited once at the end instead of after every layer,
+  each decal is drawn once (when first needed) instead of twice, and auto-coloured sponsors sample just the
+  few texels they need instead of re-blending the whole stack.
+- **Brush undo stores only what the stroke touched**: small undo steps instead of a whole-layer copy (16 MB at
+  2048 px, 64 MB at 4096 px), so undo and redo are quicker and use far less graphics memory.
+- **Painting under clipped layers**: a stroke on a layer that has clipped layers above it re-blends only the
+  area it touched.
+
+## New in 1.5.0 (imported CAD works like the demo car)
+
+Importing the team's own CAD (STEP from Inventor, or STL/OBJ/IGES/GLB) now gives the same parts and the
+same results as the built-in demo car. Checked on ARG27_PRE.stp: the import finds the demo car's 19 paintable
+parts, mirrors 100 % of the surface (was 52 %), finds the cockpit opening (was put on a front wheel) and places
+numbers and the electrical symbol where it does on the demo car (it failed before).
+
+- **Part recognition** (Import → "Recognise car parts", on by default): finds the wheels, rims, suspension,
+  driver and small hardware and sets them to "no livery"; names the bodywork like the demo car (nose cone,
+  monocoque, engine cover, sidepods, undertray fences, floor, wing main planes, flaps, endplates L/R, roll
+  hoop, headrest), cutting a one-piece body at the front wheels and the main hoop. Left/right twins are found
+  by shape, so names like "EP_1" / "EP_1_MIR" mirror correctly. A whole car exported as one mesh (STL) is split
+  into its bodies first. Untick the option to keep the CAD bodies exactly as exported.
+- **Any single-seater or GT shape, any naming**: recognition works from geometry alone, so CAD with
+  meaningless names ("Solid17", "PRT-0042") or a completely different car still maps well. Tested with
+  generated cars whose true parts are known: a bare tube-frame FSAE car (side panels, frame, exhaust, engine,
+  radiator on one side), an F1-style car (halo, shark fin, airbox, bargeboards, mirrors, 5-element front wing,
+  beam wing, diffuser with fins, T-cam) and a GT3-style closed car (bumpers, splitter, bonnet, fenders, doors,
+  skirts, roof, glass, mirrors, deck, diffuser, swan-neck wing; also as one STL mesh). Every body lands in the
+  right part, mirroring is 100 % (except parts that really are one-sided), and the cockpit is found under a halo.
+  Tubes (frames, braces, halo, exhaust) are told from plates by their volume-to-area ratio; leftover pieces of a
+  multi-piece CAD body join the piece they touch.
+- **More part types**: camera pod (T-cam), cooling ducts, winglets, nose pylons, windscreen; chimneys and
+  louvres on a sidepod join it; an exposed engine and the cockpit interior (seat, coaming) get no livery.
+  Also tested on a 1960s-style cigar car (one-piece body, roll bar, exhausts, no wings) and a raised-nose
+  F1-style car (front wing hung on pylons, chimneys, sidepod winglets): every body in the right part.
+- **Slanted strips lie straight in the atlas**: a wrap sheet that fills under 35 % of its rectangle (a
+  diagonal brace, a tube's leg) is turned to lie along its length. Demo car 374 → 407 texels per metre,
+  imported ARG27 376 → 398; on a car with braced hoops the hoop's atlas space dropped from 4.0 to 0.4 m².
+  (A few roll-hoop and edge strips of the demo car turn, so art placed on those sheets moves with them.)
+- **Wrap fix**: a degenerate scrap that the flattening solver squashed to a line is laid flat by projection
+  instead (one such scrap made a 2 km sheet and wrecked the atlas).
+- `node tools/test-cars/truth-report.mjs f1 --metrics` (or fsae-bare, fsae-procedural) runs recognition on a
+  test car with the names stripped and prints what each part was made of; `export-car.mjs` writes one as OBJ.
+- **Rename parts**: double-click a name in the Car tab. Hover a part to see which CAD bodies it came from.
+- **Sharper wrap sheets**: thin edge strips that curled up in the flat are now cut straight, which saves atlas
+  space: imported CAD 315 → 376 texels per metre, demo car 357 → 374.
+- `node tools/import-compare.mjs car.stp` prints the comparison against the demo car.
+
+## New in 1.4.2 (smoother)
+
+Everyday editing on big projects is much snappier, with the same preview (live view checked pixel-for-pixel
+against a full redraw after drags, strokes, opacity changes, undo and hiding layers).
+
+- **Editing the selected layer only redoes the last step**: moving, rotating or resizing a decal, the opacity
+  slider, brush strokes and their undo no longer re-blend every other layer.
+- **Clicking a layer is instant**: the layer stack is re-split around it in the background, and moving up the
+  stack only adds the layers in between.
+- **Hiding or changing another layer** redoes only the half of the stack (below or above the selected layer)
+  that holds it.
+- **Decal drags redraw only the area under the decal**, not the whole texture.
+- **Smarter memory budget**: when a big project is just over the layer budget, only a few layers are redrawn
+  per update instead of all of them.
+- **Layer panel patched in place** (no rebuild on every slider step), auto-colour picks read one texel, and
+  saves/auto-saves pack the project in a background worker.
+
+## New in 1.4.1 (big projects)
+
+Projects with many layers use far less memory, and switching to Sharp (4096 px) no longer runs out of
+memory. The preview is unchanged (pixel-for-pixel the same as 1.4.0, checked at 2048 and 4096 px).
+
+- **Logos, patterns and stripes are redrawn on demand**: these layers are rebuilt from their settings, so
+  only recently used ones keep a full-size texture (up to 1 GB); the rest are redrawn when needed.
+- **Image copies freed after upload**: decoded logo and art images are released from RAM once they are on
+  the graphics card, and re-decoded from the project file only when something needs the pixels.
+- **Sharp switch without resampling**: changing texture sharpness only resamples hand-painted layers;
+  everything else is redrawn at the new size when shown.
+- **Opening a project decodes art at the size it was imported at** (not always 4096 px), and does not draw
+  every layer up front.
+- **Fixed a leak**: images from the previous project were never freed on New/Open.
+
+## New in 1.4 (speed)
+
+Faster loading and painting, with exactly the same preview: every change below gives bit-for-bit the same
+geometry, textures and pixels as 1.3.1 (checked by comparing both versions).
+
+- **Car preparation on all CPU cores**: unrolling the wrap sheets and matching left/right sides run in a pool
+  of background workers, so the window stays responsive while a car loads.
+- **Prepared-car cache**: re-importing the exact same CAD file (same quality and texture size), or loading
+  the demo car again, skips tessellation and unrolling (kept on this computer, last 6 cars). A changed file
+  always gets a fresh preparation and a blank livery; nothing carries over.
+- **Faster start-up**: V8 keeps the compiled app code between launches, rarely used tools (video, wrap
+  templates, Blender export, GLB/STL/OBJ readers) load when first used, the desktop app never loads the web
+  team library, and the CAD reader and workers warm up in the background after start-up.
+- **No first-use hitches**: paint and view shaders compile in the background (parallel shader compile).
+- **Snappier brush strokes**: while you paint, only the parts of the texture the brush can reach are
+  recomputed (about 3.5x less GPU work per frame at 2048 px, 4x at 4096 px); the whole texture is redone
+  when the stroke ends. Brush dabs and decal drags also show one frame sooner.
+- **Faster picking**: every surface ray cast stops at the nearest hit (BVH), e.g. for rule checks and AI
+  plan placement.
+- **Web version**: a service worker keeps the app and demo car on the device, so repeat visits load from
+  disk (and it opens offline). The team library always comes from the network.
+
 ## New in 1.3.1
 
 - **Cleaner wrap sheets**: sheets are now split by how much the vinyl actually stretches in any direction

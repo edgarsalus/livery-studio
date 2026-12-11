@@ -1,13 +1,13 @@
 // Small IndexedDB wrapper for things the app keeps between sessions:
-// the sponsor logo library and the auto-save recovery copy.
+// the sponsor logo library, the auto-save recovery copy and prepared cars (see prepCache.js).
 const DB = 'livery-studio';
-const STORES = ['sponsors', 'autosave'];
+const STORES = ['sponsors', 'autosave', 'prepared'];
 let dbPromise = null;
 
 function db() {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB, 1);
+      const req = indexedDB.open(DB, 2);
       req.onupgradeneeded = () => {
         for (const s of STORES) if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s);
       };

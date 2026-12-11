@@ -1,6 +1,7 @@
 // The paint engine: layers stored in one UV atlas, painted from any camera (3D perspective or 2D
 // orthographic views), with decals, symmetry, finishes (gloss/matte/metal), undo and compositing.
 import * as THREE from 'three';
+import { firstHit } from '../model/pick.js';
 import { GpuPass, makeTarget, rawMaterial, hexToRgb } from './gpu.js';
 import * as S from './shaders.js';
 
@@ -62,6 +63,56 @@ function propsLabel(layer, props) {
   return `${PROP_LABELS[k] || 'Edit'}: ${layer.name}`;
 }
 
+/**
+ * Fewer rectangles [x, y, w, h] covering at least the same texels: drops ones inside another and merges pairs
+ * whose bounding box adds little area. (Overlaps are fine: every user writes the same values there.)
+ */
+function mergeRects(rects) {
+  const area = (r) => r[2] * r[3];
+  const inter = (a, b) => Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]));
+  let out = rects.map((r) => [...r]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    outer: for (let i = 0; i < out.length; i++) {
+      for (let j = 0; j < out.length; j++) {
+        if (i === j) continue;
+        const a = out[i], b = out[j];
+        const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]);
+        const box = [x0, y0, Math.max(a[0] + a[2], b[0] + b[2]) - x0, Math.max(a[1] + a[3], b[1] + b[3]) - y0];
+        if (area(box) <= 1.1 * (area(a) + area(b) - inter(a, b))) {
+          out[i] = box;
+          out.splice(j, 1);
+          changed = true;
+          break outer;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Merge rectangles greedily (least added area first) until at most max remain: fewer draw calls. */
+function mergeRectsTo(rects, max) {
+  const out = mergeRects(rects);
+  const area = (r) => r[2] * r[3];
+  while (out.length > max) {
+    let best = null;
+    for (let i = 0; i < out.length; i++) {
+      for (let j = i + 1; j < out.length; j++) {
+        const a = out[i], b = out[j];
+        const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]);
+        const box = [x0, y0, Math.max(a[0] + a[2], b[0] + b[2]) - x0, Math.max(a[1] + a[3], b[1] + b[3]) - y0];
+        const cost = area(box) - area(a) - area(b);
+        if (!best || cost < best.cost) best = { i, j, box, cost };
+      }
+    }
+    out[best.i] = best.box;
+    out.splice(best.j, 1);
+  }
+  return mergeRects(out);
+}
+
 export class PaintEngine {
   constructor(renderer) {
     this.renderer = renderer;
@@ -69,6 +120,11 @@ export class PaintEngine {
     this.size = 2048;
     this.layers = [];
     this.activeId = null;
+    this.splitId = null; // layer the below/above caches are split around
+    this.scanStart = null;
+    this.hold = 0;
+    this.halfDirty = { below: false, above: false };
+    this.resplitAt = 0;
     this.base = { color: '#d8dce3', finish: 'gloss' };
     this.mirrorAxis = 2; // symmetry plane Z = 0
     this.undoStack = [];
@@ -76,6 +132,15 @@ export class PaintEngine {
     this.stroke = null;
     this.cacheDirty = true;
     this.finalDirty = true;
+    this.finalRects = []; // atlas rectangles to redo while a brush stroke is in progress
+    this.partialUpdates = true; // false: always redo the whole atlas (same result, slower)
+    // Rasters of decal, pattern and stripe layers are only a cache of what their settings draw: at most
+    // rasterBudget bytes of them stay on the GPU (least recently used are dropped and redrawn when needed).
+    // Paint layers always keep their raster.
+    this.rasterBudget = 1024 * 1024 * 1024;
+    this.rasterUse = new Map(); // layer -> last use counter
+    this.rasterTick = 0;
+    this.rendering = null;
     this.listeners = new Set();
     this.sceneSize = 3;
     // Cockpit opening (driver's hole): shown in plain base paint. Shared by the final composite and the coverage check.
@@ -150,6 +215,16 @@ export class PaintEngine {
       }),
       cockpitCover: rawMaterial({ fragmentShader: S.COCKPIT_COVER_FRAG, uniforms: { posTex: { value: null }, nrmTex: { value: null }, layerTex: { value: null }, ...ck } }),
       copy: rawMaterial({ fragmentShader: S.COPY_FRAG, uniforms: { src: { value: null }, flipY: { value: false } } }),
+      // Exact texel copy with an integer offset: target texel t reads src texel floor(vUv * map.zw) + map.xy.
+      copyRegion: rawMaterial({
+        fragmentShader: /* glsl */ `
+in vec2 vUv;
+uniform sampler2D src;
+uniform vec4 map;
+out vec4 outColor;
+void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.xy), 0); }`,
+        uniforms: { src: { value: null }, map: { value: new THREE.Vector4() } },
+      }),
       pattern: rawMaterial({
         fragmentShader: S.PATTERN_FRAG,
         uniforms: {
@@ -214,6 +289,27 @@ export class PaintEngine {
   }
 
   // ---------- atlas / model ----------
+  /**
+   * Compile every paint/composite shader in the background (KHR_parallel_shader_compile) so the first stroke,
+   * fill or layer change doesn't stall while the GPU driver compiles. Same shaders, so the output is unchanged.
+   */
+  warmShaders() {
+    const r = this.renderer;
+    if (!r.compileAsync) return Promise.resolve();
+    const tmp = new THREE.Scene();
+    for (const m of Object.values(this.mats)) if (m && m.isMaterial) tmp.add(new THREE.Mesh(this.gpu.mesh.geometry, m));
+    const prev = r.getRenderTarget();
+    try {
+      r.setRenderTarget(this.tmpRT); // the paint shaders always draw into render targets
+      return r.compileAsync(tmp, this.gpu.camera).catch(() => {});
+    } catch (err) {
+      console.warn('Shader warm-up failed', err);
+      return Promise.resolve();
+    } finally {
+      r.setRenderTarget(prev);
+    }
+  }
+
   allocAtlas(size) {
     const old = [this.posRT, this.nrmRT, this.seamRT, this.maskRT, this.tmpRT, this.belowC, this.belowO, this.aboveC, this.aboveO, this.chainA, this.chainB, this.outColor, this.outOrm, this.outFx];
     old.forEach((rt) => rt && rt.dispose());
@@ -268,6 +364,277 @@ export class PaintEngine {
       this.occluderScene.add(o);
     }
     this.bakeSurface();
+    this.regions = null; // rebuilt by prepareStrokeRegions() when the app is idle
+    this.regionMeshes = paintable;
+  }
+
+  /**
+   * Atlas tiles for partial updates while painting: for every TILE x TILE block of texels, a bounding sphere of the
+   * car surface stored in it. A brush dab then only recomputes the tiles whose sphere can reach it on screen.
+   */
+  computeRegions(paintable) {
+    const size = this.size;
+    const T = size >= 4096 ? 32 : 16;
+    const n = size / T;
+    const bmin = new Float32Array(n * n * 3).fill(Infinity);
+    const bmax = new Float32Array(n * n * 3).fill(-Infinity);
+    const nmin = new Float32Array(n * n * 3).fill(Infinity);
+    const nmax = new Float32Array(n * n * 3).fill(-Infinity);
+    const N = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const nrmMat = new THREE.Matrix3();
+    const growN = (ti) => {
+      const k = ti * 3;
+      for (const v of N) {
+        if (v.x < nmin[k]) nmin[k] = v.x;
+        if (v.y < nmin[k + 1]) nmin[k + 1] = v.y;
+        if (v.z < nmin[k + 2]) nmin[k + 2] = v.z;
+        if (v.x > nmax[k]) nmax[k] = v.x;
+        if (v.y > nmax[k + 1]) nmax[k + 1] = v.y;
+        if (v.z > nmax[k + 2]) nmax[k + 2] = v.z;
+      }
+    };
+    const P = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const U = [0, 0, 0], V = [0, 0, 0];
+    const q = new THREE.Vector3();
+    const tmin = new THREE.Vector3(), tmax = new THREE.Vector3();
+    const grow = (ti, x0, y0, z0, x1, y1, z1) => {
+      const k = ti * 3;
+      if (x0 < bmin[k]) bmin[k] = x0;
+      if (y0 < bmin[k + 1]) bmin[k + 1] = y0;
+      if (z0 < bmin[k + 2]) bmin[k + 2] = z0;
+      if (x1 > bmax[k]) bmax[k] = x1;
+      if (y1 > bmax[k + 1]) bmax[k + 1] = y1;
+      if (z1 > bmax[k + 2]) bmax[k + 2] = z1;
+    };
+    for (const m of paintable) {
+      const g = m.geometry;
+      const pos = g.getAttribute('position');
+      const uv = g.getAttribute('uv');
+      const nrm = g.getAttribute('normal');
+      if (!pos || !uv || !g.index) continue;
+      nrmMat.getNormalMatrix(m.matrixWorld);
+      const idx = g.index.array;
+      for (let t = 0; t < idx.length; t += 3) {
+        for (let j = 0; j < 3; j++) {
+          const vi = idx[t + j];
+          P[j].fromBufferAttribute(pos, vi).applyMatrix4(m.matrixWorld);
+          if (nrm) N[j].fromBufferAttribute(nrm, vi).applyMatrix3(nrmMat).normalize();
+          else N[j].set(0, 0, 0); // unknown: no back-face culling for this tile
+          U[j] = uv.getX(vi) * size;
+          V[j] = uv.getY(vi) * size;
+        }
+        tmin.copy(P[0]).min(P[1]).min(P[2]);
+        tmax.copy(P[0]).max(P[1]).max(P[2]);
+        const tx0 = Math.max(0, Math.floor(Math.min(U[0], U[1], U[2]) / T));
+        const tx1 = Math.min(n - 1, Math.floor(Math.max(U[0], U[1], U[2]) / T));
+        const ty0 = Math.max(0, Math.floor(Math.min(V[0], V[1], V[2]) / T));
+        const ty1 = Math.min(n - 1, Math.floor(Math.max(V[0], V[1], V[2]) / T));
+        if (tx1 < tx0 || ty1 < ty0) continue;
+        for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) growN(ty * n + tx);
+        const du1 = U[1] - U[0], dv1 = V[1] - V[0], du2 = U[2] - U[0], dv2 = V[2] - V[0];
+        const det = du1 * dv2 - du2 * dv1;
+        if ((tx0 === tx1 && ty0 === ty1) || Math.abs(det) < 1e-9) {
+          for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) grow(ty * n + tx, tmin.x, tmin.y, tmin.z, tmax.x, tmax.y, tmax.z);
+          continue;
+        }
+        // Big triangle over several tiles: the part in each tile lies inside the image of the tile's corners.
+        for (let ty = ty0; ty <= ty1; ty++) {
+          for (let tx = tx0; tx <= tx1; tx++) {
+            let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+            for (let c = 0; c < 4; c++) {
+              const du = (c & 1 ? tx + 1 : tx) * T - U[0];
+              const dv = (c & 2 ? ty + 1 : ty) * T - V[0];
+              const a = (du * dv2 - du2 * dv) / det;
+              const b = (du1 * dv - du * dv1) / det;
+              q.copy(P[0]).addScaledVector(P[1].clone().sub(P[0]), a).addScaledVector(P[2].clone().sub(P[0]), b);
+              x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); z0 = Math.min(z0, q.z);
+              x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); z1 = Math.max(z1, q.z);
+            }
+            grow(ty * n + tx, Math.max(x0, tmin.x), Math.max(y0, tmin.y), Math.max(z0, tmin.z), Math.min(x1, tmax.x), Math.min(y1, tmax.y), Math.min(z1, tmax.z));
+          }
+        }
+      }
+    }
+    // Bounding spheres, with a little margin.
+    const margin = this.sceneSize * 0.002;
+    const list = [];
+    for (let i = 0; i < n * n; i++) {
+      const k = i * 3;
+      if (bmin[k] > bmax[k]) continue;
+      const cx = (bmin[k] + bmax[k]) / 2, cy = (bmin[k + 1] + bmax[k + 1]) / 2, cz = (bmin[k + 2] + bmax[k + 2]) / 2;
+      const r = Math.hypot(bmax[k] - cx, bmax[k + 1] - cy, bmax[k + 2] - cz) + margin;
+      // Normal cone (axis + sine of its half-angle) from the box around the tile's vertex normals; sin = 2: no cone.
+      let ax = 0, ay = 0, az = 0, sin = 2;
+      const lo = [nmin[k], nmin[k + 1], nmin[k + 2]], hi = [nmax[k], nmax[k + 1], nmax[k + 2]];
+      const holdsZero = lo.every((v, j) => v <= 1e-3 && hi[j] >= -1e-3);
+      if (!holdsZero) {
+        const a = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2).normalize();
+        let minDot = 1;
+        for (let c = 0; c < 8; c++) {
+          const v = new THREE.Vector3(c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]);
+          const len = v.length();
+          minDot = len < 1e-6 ? -1 : Math.min(minDot, v.dot(a) / len);
+        }
+        if (minDot > 0.05) {
+          ax = a.x;
+          ay = a.y;
+          az = a.z;
+          sin = Math.sqrt(Math.max(0, 1 - minDot * minDot)) + 0.01;
+        }
+      }
+      list.push(i, cx, cy, cz, r, ax, ay, az, sin);
+    }
+    this.regions = { tile: T, n, pad: 0, data: Float64Array.from(list), deps: null };
+  }
+
+  /**
+   * Gutter texels between sheets copy their nearest sheet texel (seam padding), which can sit in another tile.
+   * Records, per tile, the other tiles whose gutters copy from it, so partial updates stay exact. Reads the seam map
+   * back in strips; called when the app is idle after a car is loaded. Until it has run, strokes redo the whole atlas.
+   */
+  prepareStrokeRegions() {
+    if (!this.regions && this.regionMeshes) this.computeRegions(this.regionMeshes);
+    const R = this.regions;
+    if (!R || R.deps) return;
+    const size = this.size, T = R.tile, n = R.n;
+    const strip = Math.min(size, 256);
+    const px = new Float32Array(size * strip * 4);
+    const pairs = new Set();
+    for (let y0 = 0; y0 < size; y0 += strip) {
+      this.renderer.readRenderTargetPixels(this.seamRT, 0, y0, size, strip, px);
+      for (let y = 0; y < strip; y++) {
+        const rowTile = ((y0 + y) / T | 0) * n;
+        let last = -1;
+        for (let x = 0; x < size; x++) {
+          const k = (y * size + x) * 4;
+          if (px[k + 3] < 0.5) continue;
+          const sx = Math.min(size - 1, Math.max(0, Math.floor(px[k] * size)));
+          const sy = Math.min(size - 1, Math.max(0, Math.floor(px[k + 1] * size)));
+          const src = (sy / T | 0) * n + (sx / T | 0);
+          const own = rowTile + (x / T | 0);
+          if (src === own) continue;
+          const key = src * n * n + own;
+          if (key !== last) pairs.add(key);
+          last = key;
+        }
+      }
+    }
+    const deps = new Map();
+    for (const key of pairs) {
+      const src = Math.floor(key / (n * n));
+      if (!deps.has(src)) deps.set(src, []);
+      deps.get(src).push(key % (n * n));
+    }
+    R.deps = deps;
+  }
+
+  /**
+   * Texel rectangles that the brush stamps can touch, or null for "anywhere" (then the whole atlas is redone).
+   * Conservative: a tile counts when the screen circle around its bounding sphere (or its mirror image) meets a stamp
+   * and not all of its surface faces away from the camera (the brush never paints back faces).
+   */
+  strokeRects(stamps, camera, mirror) {
+    const R = this.regions;
+    if (!R || !R.deps || !stamps.length) return null;
+    const aspect = this.mats.stamp.uniforms.aspect.value || 1;
+    camera.updateMatrixWorld();
+    const vp = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements;
+    const fx = Math.abs(camera.projectionMatrix.elements[0]);
+    const fy = Math.abs(camera.projectionMatrix.elements[5]);
+    const ortho = !!camera.isOrthographicCamera;
+    const S = stamps.map((s) => [s.x, s.y, s.z / aspect, s.z]);
+    const ax = this.mirrorAxis;
+    const cam = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+    const dir = camera.getWorldDirection(new THREE.Vector3());
+    const hit = (x, y, z, r, nx0, ny0, nz0, sin) => {
+      if (sin <= 1) {
+        // Every normal in the cone faces away from every point of the sphere: nothing here can take paint.
+        if (ortho) {
+          if (nx0 * dir.x + ny0 * dir.y + nz0 * dir.z > sin + 1e-3) return false;
+        } else {
+          const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+          if (nx0 * dx + ny0 * dy + nz0 * dz > sin * Math.hypot(dx, dy, dz) + r * (1 + sin)) return false;
+        }
+      }
+      const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+      let rx, ry;
+      if (ortho) {
+        rx = r * fx;
+        ry = r * fy;
+      } else {
+        if (w - r <= 1e-6) return true; // reaches the camera plane: can't bound it on screen
+        rx = (r * fx) / (w - r);
+        ry = (r * fy) / (w - r);
+      }
+      const nx = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / w;
+      const ny = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / w;
+      for (const [sx, sy, srx, sry] of S) if (Math.abs(nx - sx) <= rx + srx && Math.abs(ny - sy) <= ry + sry) return true;
+      return false;
+    };
+    const m = (v, j) => (ax === j ? -v : v);
+    return this.tileRects((x, y, z, r, nx0, ny0, nz0, sin) =>
+      hit(x, y, z, r, nx0, ny0, nz0, sin) || (mirror && hit(m(x, 0), m(y, 1), m(z, 2), r, m(nx0, 0), m(ny0, 1), m(nz0, 2), sin)));
+  }
+
+  /**
+   * Atlas rectangles covering every tile for which hit(sphere centre, radius, normal cone) is true, plus the
+   * gutter texels elsewhere that copy from them. [] = nothing, null = too much (do it all).
+   */
+  tileRects(hitTile) {
+    const R = this.regions;
+    if (!R || !R.deps) return null;
+    const { n, tile, pad, data } = R;
+    const on = new Uint8Array(n * n);
+    let count = 0;
+    for (let i = 0; i < data.length; i += 9) {
+      if (on[data[i]]) continue;
+      if (hitTile(data[i + 1], data[i + 2], data[i + 3], data[i + 4], data[i + 5], data[i + 6], data[i + 7], data[i + 8])) {
+        on[data[i]] = 1;
+        count++;
+      }
+    }
+    // Gutter texels elsewhere that copy from the tiles hit.
+    for (let i = 0; i < data.length; i += 9) {
+      const deps = on[data[i]] === 1 && R.deps.get(data[i]);
+      if (deps) for (const t of deps) if (!on[t]) (on[t] = 2), count++;
+    }
+    if (!count) return [];
+    if (count > n * n * 0.4) return null;
+    // Merge hit tiles into few rectangles (each is one draw): runs along each row, bridging one-tile gaps,
+    // then runs on the next row that mostly overlap an open rectangle extend it.
+    const rects = [];
+    let open = [];
+    for (let ty = 0; ty <= n; ty++) {
+      const runs = [];
+      if (ty < n) {
+        for (let tx = 0; tx < n; tx++) {
+          if (!on[ty * n + tx]) continue;
+          const last = runs[runs.length - 1];
+          if (last && tx - last[1] <= 2) last[1] = tx;
+          else runs.push([tx, tx]);
+        }
+      }
+      const next = [];
+      for (const [x0, x1] of runs) {
+        const i = open.findIndex((r) => {
+          const u0 = Math.min(r.x0, x0), u1 = Math.max(r.x1, x1);
+          return x0 <= r.x1 && x1 >= r.x0 && u1 - u0 + 1 <= 1.1 * Math.max(r.x1 - r.x0 + 1, x1 - x0 + 1);
+        });
+        if (i >= 0) {
+          const r = open.splice(i, 1)[0];
+          next.push({ x0: Math.min(r.x0, x0), x1: Math.max(r.x1, x1), y0: r.y0, y1: ty });
+        } else next.push({ x0, x1, y0: ty, y1: ty });
+      }
+      rects.push(...open);
+      open = next;
+    }
+    const size = this.size;
+    const out = rects.map(({ x0, x1, y0, y1 }) => {
+      const a = Math.max(0, x0 * tile - pad), b = Math.max(0, y0 * tile - pad);
+      const c = Math.min(size, (x1 + 1) * tile + pad), d = Math.min(size, (y1 + 1) * tile + pad);
+      return [a, b, c - a, d - b];
+    });
+    return out.length > 64 ? null : out;
   }
 
   bakeSurface() {
@@ -330,12 +697,93 @@ export class PaintEngine {
 
   newLayer(props) {
     const id = `L${Date.now().toString(36)}${(layerCounter++).toString(36)}`;
-    const rt = makeTarget(this.size);
-    this.gpu.clear(rt);
     const layer = { name: 'Layer', type: 'paint', visible: true, opacity: 1, finish: 'gloss', locked: false, clip: false, ...props };
     layer.id = props && props.id ? props.id : id;
-    layer.rt = rt;
+    // layer.rt: the layer's texture-atlas raster. Decal/pattern/stripe rasters are drawn on first use (see raster()).
+    Object.defineProperty(layer, '_rt', { value: null, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(layer, 'rt', { get: () => this.raster(layer), set: (v) => (layer._rt = v), enumerable: false, configurable: true });
+    if (!this.isProcedural(layer)) layer.rt; // paint layers: allocate (cleared) now
     return layer;
+  }
+
+  /** Decal, pattern and stripe layers: their raster can always be redrawn from their settings. */
+  isProcedural(L) {
+    return L.type === 'decal' || L.type === 'pattern' || L.type === 'stripe';
+  }
+
+  /** The layer's raster; draws a procedural layer's raster when it isn't cached. */
+  raster(L) {
+    if (!L._rt) {
+      L._rt = makeTarget(this.size);
+      if (this.isProcedural(L) && this.rendering !== L) {
+        // Same pixels as before it was dropped, so caches built from it stay valid.
+        const cd = this.cacheDirty;
+        const fd = this.finalDirty;
+        const lazy = this.lazyDraw;
+        this.lazyDraw = true;
+        try {
+          this.drawProcedural(L);
+        } finally {
+          this.lazyDraw = lazy;
+          this.cacheDirty = cd;
+          this.finalDirty = fd;
+        }
+      } else this.gpu.clear(L._rt);
+    }
+    if (this.isProcedural(L)) this.touchRaster(L);
+    else this.rasterUse.delete(L);
+    return L._rt;
+  }
+
+  drawProcedural(L) {
+    if (L.type === 'decal') this.renderDecal(L);
+    else if (L.type === 'pattern') this.renderPattern(L);
+    else if (L.type === 'stripe') this.renderStripe(L);
+  }
+
+  /** Mark a procedural raster as just used and drop the least recently used ones beyond the budget. */
+  touchRaster(L) {
+    this.rasterUse.set(L, ++this.rasterTick);
+    const each = this.size * this.size * 4;
+    const keep = Math.max(4, Math.floor(this.rasterBudget / each));
+    if (this.rasterUse.size <= keep) return;
+    const protect = new Set([this.active, this.splitLayer, this.rendering, L]);
+    for (const a of [this.active, this.splitLayer]) if (a && a.clip) protect.add(this.clipBase(a));
+    // Least recently used first; during a cache rebuild (a scan through every layer in order), layers already
+    // used by this scan go first, newest first: they are needed again last, so a stack that is a little over
+    // budget redraws a few layers per rebuild instead of all of them.
+    const scan = this.scanStart;
+    const order = [...this.rasterUse].sort((x, y) => {
+      if (scan != null) {
+        const sx = x[1] > scan, sy = y[1] > scan;
+        if (sx !== sy) return sx ? -1 : 1;
+        if (sx) return y[1] - x[1];
+      }
+      return x[1] - y[1];
+    });
+    for (const [M] of order) {
+      if (this.rasterUse.size <= keep) break;
+      if (protect.has(M) || this.rasterUse.get(M) >= this.rasterTick - 2) continue;
+      this.dropRaster(M);
+    }
+  }
+
+  /** Free a layer's raster (a procedural one is redrawn when next needed). */
+  dropRaster(L) {
+    if (L._rt) L._rt.dispose();
+    L._rt = null;
+    this.rasterUse.delete(L);
+  }
+
+  /** Run a procedural render of L (re-entrancy guard so its raster isn't drawn twice). */
+  asRendering(L, fn) {
+    const prev = this.rendering;
+    this.rendering = L;
+    try {
+      return fn();
+    } finally {
+      this.rendering = prev;
+    }
   }
 
   addLayer(layer, index = null, { select = true, undoable = true } = {}) {
@@ -374,7 +822,7 @@ export class PaintEngine {
         dispose: () => {},
       });
     }
-    if (dispose) layer.rt.dispose();
+    if (dispose) this.dropRaster(layer);
     this.layersChanged();
   }
 
@@ -393,7 +841,7 @@ export class PaintEngine {
       stripe: layer.stripe ? JSON.parse(JSON.stringify(layer.stripe)) : undefined,
       clip: layer.clip,
     });
-    this.copyInto(layer.rt.texture, copy.rt);
+    if (!this.isProcedural(copy)) this.copyInto(layer.rt.texture, copy.rt);
     this.addLayer(copy, this.layers.indexOf(layer) + 1);
     return copy;
   }
@@ -414,7 +862,8 @@ export class PaintEngine {
   /** Change layer properties with undo (props: visible, opacity, finish, name, ...). */
   setLayerProps(layer, props, { undoable = true, mergeKey = null } = {}) {
     const before = {};
-    for (const k of Object.keys(props)) before[k] = layer[k];
+    const keys = Object.keys(props);
+    for (const k of keys) before[k] = layer[k];
     Object.assign(layer, props);
     if (undoable) {
       const top = this.undoStack[this.undoStack.length - 1];
@@ -428,18 +877,18 @@ export class PaintEngine {
           after: { ...props },
           undo: () => {
             Object.assign(layer, before);
-            this.layersChanged();
+            this.layerChanged(layer, keys);
           },
           redo: () => {
             Object.assign(layer, entry.after);
-            this.layersChanged();
+            this.layerChanged(layer, keys);
           },
           dispose: () => {},
         };
         this.pushUndo(entry);
       }
     }
-    this.layersChanged();
+    this.layerChanged(layer, keys);
   }
 
   setBase(props, { mergeKey = null, undoable = true } = {}) {
@@ -466,9 +915,75 @@ export class PaintEngine {
   }
 
   selectLayer(id) {
+    // Selecting doesn't change the picture: the caches stay split around the previous layer and are re-split
+    // around the new one a moment later (or at once when it gets edited), so clicking through layers is instant.
     this.activeId = id;
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    if (id !== this.splitId) this.resplitAt = performance.now() + 400;
+    this.emit('layers');
+  }
+
+  /** The layer the below/above caches are split around (normally the active layer). */
+  get splitLayer() {
+    return this.splitId ? this.layers.find((l) => l.id === this.splitId) || null : null;
+  }
+
+  /**
+   * Can a change to L be shown by redoing only the final composite? True when the caches are split around L
+   * and no clipped layer above uses L as its mask (the caches don't contain L, so they stay valid).
+   */
+  quickEdit(L, keys = null) {
+    if (this.cacheDirty || !L || L.id !== this.splitId) return false;
+    if (keys && keys.includes('clip')) return false;
+    const i = this.layers.indexOf(L);
+    if (i < 0) return false;
+    const next = this.layers[i + 1];
+    return !(next && next.clip && !L.clip);
+  }
+
+  /** L's pixels or blend settings changed. */
+  markChanged(L, keys = null, rects = null) {
+    if (this.lazyDraw) return; // a dropped raster redrawn unchanged
+    // First edit after selecting a layer: split the caches around it now, then the edit itself is cheap.
+    if (!this.cacheDirty && L && L.id === this.activeId && this.splitId !== L.id) this.resplit();
+    if (rects && this.quickEdit(L, keys)) {
+      // Only these rectangles of the layer changed: redo just their part of the final composite.
+      if (!this.finalDirty) this.finalRects.push(...rects);
+      return;
+    }
+    if (!this.quickEdit(L, keys)) {
+      // Only the cache half (below / above the split layer) that holds L, and any layers clipped to L, needs
+      // redoing; when the change is limited to some rectangles, only those rectangles of it.
+      const sides = this.sidesOf(L, keys);
+      if (!sides) this.cacheDirty = true;
+      else {
+        for (const k of sides) {
+          const h = this.halfDirty[k];
+          if (rects && h !== true) this.halfDirty[k] = (h || []).concat(rects);
+          else this.halfDirty[k] = true;
+        }
+      }
+    }
+    if (rects && !this.cacheDirty) {
+      if (!this.finalDirty) this.finalRects.push(...rects);
+    } else this.finalDirty = true;
+  }
+
+  /** Which cache halves a change to L affects, or null when unsure (then everything is rebuilt). */
+  sidesOf(L, keys) {
+    if (this.cacheDirty || !L || (keys && keys.includes('clip'))) return null;
+    const s = this.layers.indexOf(this.splitLayer);
+    const i = this.layers.indexOf(L);
+    if (s < 0 || i < 0) return null;
+    const side = (j) => (j < s ? 'below' : 'above');
+    const out = new Set();
+    if (i !== s) out.add(side(i));
+    if (!L.clip) for (let j = i + 1; j < this.layers.length && this.layers[j].clip; j++) if (j !== s) out.add(side(j));
+    return out;
+  }
+
+  /** A layer's settings changed (name/lock only: nothing to redraw). */
+  layerChanged(L, keys = null, rects = null) {
+    if (!(keys && keys.length && keys.every((k) => k === 'name' || k === 'locked'))) this.markChanged(L, keys, rects);
     this.emit('layers');
   }
 
@@ -478,10 +993,10 @@ export class PaintEngine {
     this.emit('layers');
   }
 
-  copyInto(srcTex, target, flipY = false) {
+  copyInto(srcTex, target, flipY = false, rects = null) {
     this.mats.copy.uniforms.src.value = srcTex;
     this.mats.copy.uniforms.flipY.value = flipY;
-    this.gpu.run(this.mats.copy, target);
+    this.gpu.run(this.mats.copy, target, { rects });
   }
 
   snapshot(layer) {
@@ -497,7 +1012,8 @@ export class PaintEngine {
       layer.rt = snap;
       snap = cur;
       if (extra) extra.swap();
-      this.layersChanged();
+      if (extra) this.layersChanged();
+      else this.layerChanged(layer);
     };
     this.pushUndo({ label: this.rasterLabel || `Paint ${layer.name}`, undo: swap, redo: swap, dispose: () => snap.dispose() });
     this.rasterLabel = null;
@@ -632,6 +1148,8 @@ export class PaintEngine {
   beginStroke(camera, width, height, opts) {
     const layer = this.active;
     if (!layer || layer.type !== 'paint' || layer.locked || !layer.visible) return false;
+    this.ensureCaches();
+    if (this.splitId !== layer.id) this.resplit();
     const w = Math.min(width, 2048);
     const h = Math.round((height * w) / width);
     this.renderDepthFar(camera, this.viewDepth, w, h);
@@ -642,7 +1160,7 @@ export class PaintEngine {
     st.uniforms.aspect.value = width / height;
     st.uniforms.partLock.value = opts.partLock >= 0 ? opts.partLock + 1 : -1;
     st.uniforms.useShape.value = false;
-    this.stroke = { layer, camera, opts, queue: [], color: hexToRgb(opts.color), heightPx: height };
+    this.stroke = { layer, camera, opts, queue: [], color: hexToRgb(opts.color), heightPx: height, rects: [], full: false };
     this.finalDirty = true;
     return true;
   }
@@ -677,13 +1195,29 @@ export class PaintEngine {
     const s = this.stroke;
     if (!s || !s.queue.length) return;
     const st = this.mats.stamp;
+    // Only the sheets these stamps can reach change: redo just their part of the atlas (identical result).
+    const rects = this.partialUpdates ? this.strokeRects(s.queue, s.camera, s.opts.mirror) : null;
     while (s.queue.length) {
       const batch = s.queue.splice(0, 64);
       batch.forEach((v, i) => st.uniforms.stamps.value[i].copy(v));
       st.uniforms.stampCount.value = batch.length;
-      this.gpu.run(st, this.maskRT);
+      if (rects && !rects.length) continue;
+      this.gpu.run(st, this.maskRT, { rects });
     }
-    this.finalDirty = true;
+    if (!rects) {
+      this.finalDirty = true;
+      s.full = true;
+    } else if (rects.length) {
+      this.finalRects.push(...rects);
+      if (!s.full) {
+        s.seen = s.seen || new Set();
+        for (const r of rects) {
+          const k = r.join(',');
+          if (!s.seen.has(k)) (s.seen.add(k), s.rects.push(r));
+        }
+        if (s.rects.length > 160) s.full = true; // a long stroke all over: treat as whole-layer
+      }
+    }
   }
 
   endStroke() {
@@ -691,7 +1225,8 @@ export class PaintEngine {
     if (!s) return;
     this.flushStamps();
     this.rasterLabel = s.opts.erase ? 'Erase' : 'Brush stroke';
-    this.commitMask(s.layer, s.color, s.opts.opacity, s.opts.erase);
+    // Only the atlas rectangles the stroke reached can change: commit and keep undo data for just those.
+    this.commitMask(s.layer, s.color, s.opts.opacity, s.opts.erase, s.full ? null : mergeRectsTo(s.rects, 12));
     this.stroke = null;
   }
 
@@ -700,20 +1235,69 @@ export class PaintEngine {
     this.finalDirty = true;
   }
 
-  commitMask(layer, color, opacity, erase) {
-    const snap = this.snapshot(layer);
+  commitMask(layer, color, opacity, erase, rects = null) {
+    if (rects && !rects.length) return; // the stroke touched nothing
     const c = this.mats.commit;
     c.uniforms.layerTex.value = layer.rt.texture;
     c.uniforms.maskTex.value = this.maskRT.texture;
     c.uniforms.color.value.copy(color);
     c.uniforms.opacity.value = opacity;
     c.uniforms.erase.value = !!erase;
+    if (rects) {
+      // The mask is empty outside rects, so only they change: save them for undo, commit there, copy back.
+      const saved = this.saveRegions(layer.rt, rects);
+      this.gpu.run(c, this.tmpRT, { rects });
+      this.copyInto(this.tmpRT.texture, layer.rt, false, rects);
+      this.pushRegionUndo(layer, saved);
+      this.layerChanged(layer, null, rects);
+      return;
+    }
+    const snap = this.snapshot(layer);
     this.gpu.run(c, this.tmpRT);
     const old = layer.rt;
     layer.rt = this.tmpRT;
     this.tmpRT = old;
     this.pushRasterUndo(layer, snap);
-    this.layersChanged();
+    this.layerChanged(layer);
+  }
+
+  /** Copy rectangles of a target into small targets: [{ rect, rt }]. */
+  saveRegions(target, rects) {
+    const m = this.mats.copyRegion;
+    m.uniforms.src.value = target.texture;
+    return rects.map(([x, y, w, h]) => {
+      const rt = makeTarget(w, { height: h });
+      m.uniforms.map.value.set(x, y, w, h);
+      this.gpu.run(m, rt);
+      return { rect: [x, y, w, h], rt };
+    });
+  }
+
+  /** Write saved rectangles back into a target. */
+  restoreRegions(target, saved) {
+    const m = this.mats.copyRegion;
+    const size = target.width;
+    for (const { rect, rt } of saved) {
+      m.uniforms.src.value = rt.texture;
+      m.uniforms.map.value.set(-rect[0], -rect[1], size, target.height);
+      this.gpu.run(m, target, { rects: [rect] });
+    }
+  }
+
+  /** Undo entry for a stroke that changed only some rectangles of a layer (swap is its own inverse). */
+  pushRegionUndo(layer, saved) {
+    let regions = saved;
+    const rects = saved.map((r) => r.rect);
+    const swap = () => {
+      if (layer.rt.width !== this.size) return; // the atlas size changed since: nothing to swap into
+      const cur = this.saveRegions(layer.rt, rects);
+      this.restoreRegions(layer.rt, regions);
+      regions.forEach((r) => r.rt.dispose());
+      regions = cur;
+      this.layerChanged(layer, null, rects);
+    };
+    this.pushUndo({ label: this.rasterLabel || `Paint ${layer.name}`, undo: swap, redo: swap, dispose: () => regions.forEach((r) => r.rt.dispose()) });
+    this.rasterLabel = null;
   }
 
   /** Fill a whole part (partIndex) or every part (-1) of the active paint layer. */
@@ -753,6 +1337,43 @@ export class PaintEngine {
     return cam;
   }
 
+  /**
+   * Atlas rectangles that can hold paint from any of these (projected, not sheet) decals: tiles touching the
+   * decal's projection box, or its mirror image when it is mirrored. null = unknown or too big.
+   */
+  decalRects(decals) {
+    const boxes = [];
+    const ax = this.mirrorAxis;
+    for (const d of decals) {
+      if (!d || d.sheet) return null;
+      const cam = this.decalCamera(d);
+      const e = cam.matrixWorld.elements;
+      const axes = [[e[0], e[1], e[2]], [e[4], e[5], e[6]], [e[8], e[9], e[10]]];
+      const half = [Math.abs(cam.right - cam.left) / 2, Math.abs(cam.top - cam.bottom) / 2, d.depth / 2];
+      const c = [d.center.x, d.center.y, d.center.z];
+      boxes.push({ c, axes, half });
+      if (d.mirror) {
+        const f = (v) => v.map((x, j) => (j === ax ? -x : x));
+        boxes.push({ c: f(c), axes: axes.map(f), half });
+      }
+    }
+    if (!boxes.length) return [];
+    return this.tileRects((x, y, z, r) => {
+      for (const { c, axes, half } of boxes) {
+        const dx = x - c[0], dy = y - c[1], dz = z - c[2];
+        let q = 0;
+        for (let k = 0; k < 3; k++) {
+          const a = axes[k];
+          const o = Math.abs(dx * a[0] + dy * a[1] + dz * a[2]) - half[k];
+          if (o > 0) q += o * o;
+        }
+        const rr = r * 1.01 + 1e-5;
+        if (q <= rr * rr) return true;
+      }
+      return false;
+    });
+  }
+
   /** The wrap sheet a sheet decal sits on (looked up by name, so it survives a re-layout). */
   sheetOf(decal) {
     const list = this.sheets || [];
@@ -760,6 +1381,10 @@ export class PaintEngine {
   }
 
   renderSheetDecal(layer) {
+    return this.asRendering(layer, () => this.renderSheetDecalNow(layer));
+  }
+
+  renderSheetDecalNow(layer) {
     const d = layer.decal;
     const sh = this.sheetOf(d);
     if (!sh) {
@@ -784,8 +1409,7 @@ export class PaintEngine {
     this.bakeScene.overrideMaterial = m;
     this.gpu.renderScene(this.bakeScene, this.gpu.camera, layer.rt, 0x000000, 0);
     this.bakeScene.overrideMaterial = null;
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    this.markChanged(layer);
   }
 
   /** Create a layer whose artwork is drawn flat on one wrap sheet (vb = [x, y, w, h] in sheet mm). */
@@ -803,7 +1427,6 @@ export class PaintEngine {
         recolor: { on: false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 },
       },
     });
-    this.renderSheetDecal(layer);
     this.addLayer(layer);
     return layer;
   }
@@ -814,7 +1437,7 @@ export class PaintEngine {
    */
   /** The finished livery in sRGB (for flat sheet views), cached until something changes. */
   flatColor() {
-    if (this.cacheDirty) this.rebuildCaches();
+    this.ensureCaches();
     if (this.flatRT && this.flatRT.width === this.size && !this.flatDirty) return this.flatRT;
     if (!this.flatRT || this.flatRT.width !== this.size) {
       if (this.flatRT) this.flatRT.dispose();
@@ -848,7 +1471,12 @@ export class PaintEngine {
     return out;
   }
 
-  renderDecal(layer) {
+  renderDecal(layer, rects = null) {
+    return this.asRendering(layer, () => this.renderDecalNow(layer, rects));
+  }
+
+  /** rects: only redraw these atlas rectangles (they must cover the old and new decal footprints). */
+  renderDecalNow(layer, rects = null) {
     if (!layer.decal || !layer.imageTex) return;
     if (layer.decal.sheet) {
       this.renderSheetDecal(layer);
@@ -873,9 +1501,10 @@ export class PaintEngine {
       m.uniforms.colA.value.copy(hexToRgb(scheme[slotA] || '#ffffff'));
       m.uniforms.colB.value.copy(hexToRgb(scheme[rc.slotB ?? 1] || '#ffffff'));
     } else m.uniforms.recolorMode.value = 0;
-    this.gpu.run(m, layer.rt, { clear: true });
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    if (rects && !layer._rt) rects = null; // a dropped raster is drawn whole
+    if (rects && !rects.length) return;
+    this.gpu.run(m, layer.rt, { clear: true, rects });
+    this.markChanged(layer, null, rects);
   }
 
   /** Create a decal layer from an image texture at a surface point. */
@@ -890,7 +1519,6 @@ export class PaintEngine {
       text,
       decal: { center: center.clone(), dir: dir.clone(), up: up.clone(), width, aspect, rotation: 0, depth: Math.max(width, width * aspect) * 1.2, mirror: false, readable: true, flipX: false, recolor: recolor || { on: false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 } },
     });
-    this.renderDecal(layer);
     this.addLayer(layer);
     return layer;
   }
@@ -899,7 +1527,10 @@ export class PaintEngine {
   updateDecal(layer, props, { mergeKey = null } = {}) {
     const before = cloneDecal(layer.decal);
     Object.assign(layer.decal, props);
-    this.renderDecal(layer);
+    // Dragging / resizing a decal: only the atlas tiles under its old and new place change.
+    const rects = this.partialUpdates && layer.imageTex && layer._rt ? this.decalRects([before, layer.decal]) : null;
+    if (layer._rt) this.renderDecal(layer, rects);
+    else this.markChanged(layer); // not drawn yet: drawn with the new settings when first needed
     const top = this.undoStack[this.undoStack.length - 1];
     if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) {
       top.after = cloneDecal(layer.decal);
@@ -912,18 +1543,19 @@ export class PaintEngine {
         undo: () => {
           layer.decal = cloneDecal(before);
           this.renderDecal(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         redo: () => {
           layer.decal = cloneDecal(entry.after);
           this.renderDecal(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         dispose: () => {},
       };
       this.pushUndo(entry);
     }
-    this.layersChanged();
+    if (rects) this.emit('layers'); // renderDecal already marked what changed
+    else this.layerChanged(layer);
   }
 
   /** Replace a decal's image (e.g. edited text). */
@@ -933,7 +1565,8 @@ export class PaintEngine {
     layer.imageTex = imageTex;
     Object.assign(layer, extra);
     if (!keepAspect && !layer.decal.sheet) layer.decal.aspect = imageTex.image.height / imageTex.image.width;
-    this.renderDecal(layer);
+    if (layer._rt) this.renderDecal(layer);
+    else this.markChanged(layer);
     const next = { image, imageTex, aspect: layer.decal.aspect, text: layer.text };
     const apply = (s) => {
       layer.image = s.image;
@@ -941,10 +1574,10 @@ export class PaintEngine {
       layer.text = s.text;
       layer.decal.aspect = s.aspect;
       this.renderDecal(layer);
-      this.layersChanged();
+      this.layerChanged(layer);
     };
     this.pushUndo({ label: `Edit ${layer.name}`, undo: () => apply(prev), redo: () => apply(next), dispose: () => {} });
-    this.layersChanged();
+    this.layerChanged(layer);
   }
 
   /** Livery colour under a decal (layers below it, sampled at a few points of the decal). Returns [r,g,b] 0-1 or null. */
@@ -961,22 +1594,23 @@ export class PaintEngine {
     const offs = [[0, 0], [-0.3, 0], [0.3, 0], [0, -0.3], [0, 0.3]];
     const wasVisible = layer.visible;
     layer.visible = false;
-    this.cacheDirty = true;
-    const sum = [0, 0, 0];
-    let n = 0;
+    this.markChanged(layer);
+    const uvs = [];
     for (const [ox, oy] of offs) {
       const o = d.center.clone().addScaledVector(ax, ox * d.width).addScaledVector(ay, oy * d.width * d.aspect).addScaledVector(d.dir, -d.depth / 2);
       ray.set(o, d.dir.clone().normalize());
       ray.far = d.depth;
-      const hit = ray.intersectObjects(meshes, false)[0];
-      if (!hit || !hit.uv) continue;
-      const px = this.sampleColor(hit.uv);
+      const hit = firstHit(ray, meshes);
+      if (hit && hit.uv) uvs.push(hit.uv);
+    }
+    const sum = [0, 0, 0];
+    let n = 0;
+    for (const px of this.sampleColors(uvs)) {
       sum[0] += px[0] / 255; sum[1] += px[1] / 255; sum[2] += px[2] / 255;
       n++;
     }
     layer.visible = wasVisible;
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    this.markChanged(layer);
     return n ? sum.map((v) => v / n) : null;
   }
 
@@ -995,7 +1629,7 @@ export class PaintEngine {
     if (rc.autoSlot !== best) {
       layer.decal.recolor = { ...rc, autoSlot: best };
       this.renderDecal(layer);
-      this.layersChanged();
+      this.layerChanged(layer);
     }
   }
 
@@ -1009,7 +1643,9 @@ export class PaintEngine {
     if (layer.type !== 'decal' && layer.type !== 'pattern' && layer.type !== 'stripe') return;
     const prev = { type: layer.type, decal: layer.decal, kind: layer.kind, pattern: layer.pattern, stripe: layer.stripe };
     const apply = (s) => {
+      layer.rt; // make sure the raster exists before it becomes the paint
       Object.assign(layer, s);
+      layer.rt; // keeps (paint) or re-registers (procedural) it
       this.layersChanged();
     };
     const next = { type: 'paint', decal: null, kind: undefined, pattern: null, stripe: null };
@@ -1054,12 +1690,15 @@ export class PaintEngine {
     const d = PATTERN_DEFAULTS[def.id] || {};
     const { finish, ...rest } = d;
     const layer = this.newLayer({ name: def.label, type: 'pattern', finish: finish || 'gloss', pattern: { ...BASE_PATTERN, ...rest, ...overrides, type: def.id } });
-    this.renderPattern(layer);
-    this.addLayer(layer);
+    this.addLayer(layer); // raster drawn on first use
     return layer;
   }
 
   renderPattern(layer) {
+    return this.asRendering(layer, () => this.renderPatternNow(layer));
+  }
+
+  renderPatternNow(layer) {
     const P = layer.pattern;
     if (!P) return;
     const def = PATTERNS.find((p) => p.id === P.type) || PATTERNS[0];
@@ -1085,14 +1724,14 @@ export class PaintEngine {
     u.boxMin.value.copy(this.carBox.min);
     u.boxMax.value.copy(this.carBox.max);
     this.gpu.run(this.mats.pattern, layer.rt, { clear: true });
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    this.markChanged(layer);
   }
 
   updatePattern(layer, props, { mergeKey = null } = {}) {
     const before = { ...layer.pattern };
     Object.assign(layer.pattern, props);
-    this.renderPattern(layer);
+    if (layer._rt) this.renderPattern(layer);
+    else this.markChanged(layer);
     const top = this.undoStack[this.undoStack.length - 1];
     if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) top.after = { ...layer.pattern };
     else {
@@ -1104,30 +1743,33 @@ export class PaintEngine {
         undo: () => {
           layer.pattern = { ...before };
           this.renderPattern(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         redo: () => {
           layer.pattern = { ...entry.after };
           this.renderPattern(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         dispose: () => {},
       };
       this.pushUndo(entry);
     }
-    this.layersChanged();
+    this.layerChanged(layer);
   }
 
   // ---------- surface stripes ----------
   /** stripe: { pts: [[x,y,z]...], nrms: [[x,y,z]...], width (mm), color, outlineWidth (mm), outline, feather (mm), mirror, round } */
   addStripeLayer(stripe, name = 'Stripe') {
     const layer = this.newLayer({ name, type: 'stripe', stripe: { width: 60, color: '#e10600', outlineWidth: 0, outline: '#ffffff', feather: 0.6, mirror: true, round: false, ...stripe } });
-    this.renderStripe(layer);
-    this.addLayer(layer);
+    this.addLayer(layer); // raster drawn on first use
     return layer;
   }
 
   renderStripe(layer) {
+    return this.asRendering(layer, () => this.renderStripeNow(layer));
+  }
+
+  renderStripeNow(layer) {
     const St = layer.stripe;
     if (!St) return;
     const u = this.mats.stripe.uniforms;
@@ -1150,15 +1792,15 @@ export class PaintEngine {
     u.mirror.value = !!St.mirror;
     u.capRound.value = !!St.round;
     this.gpu.run(this.mats.stripe, layer.rt, { clear: true });
-    this.cacheDirty = true;
-    this.finalDirty = true;
+    this.markChanged(layer);
   }
 
   updateStripe(layer, props, { mergeKey = null } = {}) {
     const clone = (x) => ({ ...x, pts: x.pts ? x.pts.map((p) => [...p]) : [], nrms: x.nrms ? x.nrms.map((p) => [...p]) : [] });
     const before = clone(layer.stripe);
     Object.assign(layer.stripe, props);
-    this.renderStripe(layer);
+    if (layer._rt) this.renderStripe(layer);
+    else this.markChanged(layer);
     const top = this.undoStack[this.undoStack.length - 1];
     if (mergeKey && top && top.mergeKey === mergeKey && top.layer === layer) top.after = clone(layer.stripe);
     else {
@@ -1170,31 +1812,29 @@ export class PaintEngine {
         undo: () => {
           layer.stripe = clone(before);
           this.renderStripe(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         redo: () => {
           layer.stripe = clone(entry.after);
           this.renderStripe(layer);
-          this.layersChanged();
+          this.layerChanged(layer);
         },
         dispose: () => {},
       };
       this.pushUndo(entry);
     }
-    this.layersChanged();
+    this.layerChanged(layer);
   }
 
   /** Re-render all procedural layers (after the model or atlas changed). */
+  /** The car or layout changed: drop every decal/pattern/stripe raster; each is redrawn when next needed. */
   rerenderProcedural() {
-    for (const c of this.concepts) {
-      const layers = c === this.concepts[this.conceptIndex] ? this.layers : c.layers;
-      for (const L of layers) {
-        if (L.type === 'decal') this.renderDecal(L);
-        if (L.type === 'pattern') this.renderPattern(L);
-        if (L.type === 'stripe') this.renderStripe(L);
-      }
-    }
+    this.stashConcept();
+    for (const c of this.concepts) for (const L of c.layers) if (this.isProcedural(L)) this.dropRaster(L);
+    this.cacheDirty = true;
+    this.finalDirty = true;
   }
+
 
   // ---------- colour schemes ----------
   /** Map scheme colours from -> to on every layer and the base. Undoable as one step. */
@@ -1311,7 +1951,7 @@ export class PaintEngine {
       c.plan = this.concept.plan || null;
       c.layers = this.layers.map((L) => {
         const copy = this.newLayer({ ...L, id: undefined, rt: undefined, decal: L.decal ? cloneDecal(L.decal) : undefined, pattern: L.pattern ? { ...L.pattern } : undefined, stripe: L.stripe ? JSON.parse(JSON.stringify(L.stripe)) : undefined, text: L.text ? { ...L.text } : undefined });
-        this.copyInto(L.rt.texture, copy.rt);
+        if (!this.isProcedural(L)) this.copyInto(L.rt.texture, copy.rt); // procedural ones draw themselves
         return copy;
       });
       const ai = this.layers.indexOf(this.active);
@@ -1327,7 +1967,7 @@ export class PaintEngine {
     if (this.concepts.length <= 1) return;
     this.stashConcept();
     const [c] = this.concepts.splice(index, 1);
-    for (const L of c.layers) L.rt.dispose();
+    for (const L of c.layers) this.dropRaster(L);
     for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
     const next = Math.min(index, this.concepts.length - 1);
     this.conceptIndex = -1;
@@ -1398,46 +2038,118 @@ export class PaintEngine {
     return null;
   }
 
+  /** Bring the below/above caches up to date (as update() would). */
+  ensureCaches() {
+    if (this.cacheDirty) this.rebuildCaches();
+    else if (this.halfDirty.below || this.halfDirty.above) this.rebuildHalves();
+  }
+
   rebuildCaches() {
-    const activeIdx = this.layers.indexOf(this.active);
-    const b = this.mats.blend;
-    const solid = this.mats.solid;
-    const below = activeIdx < 0 ? [] : this.layers.slice(0, activeIdx);
-    const above = activeIdx < 0 ? this.layers : this.layers.slice(activeIdx + 1);
-    for (const mode of [0, 1, 2]) {
-      const baseV = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
-      solid.uniforms.color.value.set(baseV.x, baseV.y, baseV.z, 1);
-      let acc = this.chainA;
-      let other = this.chainB;
-      this.gpu.run(solid, acc);
-      for (const L of below) {
-        if (!this.layerShown(L)) continue;
-        this.blendStep(b, acc, other, L, false, mode);
-        [acc, other] = [other, acc];
-      }
-      this.copyInto(acc.texture, [this.belowC, this.belowO, this.belowF][mode]);
-      solid.uniforms.color.value.set(0, 0, 0, 0);
-      acc = this.chainA;
-      other = this.chainB;
-      this.gpu.run(solid, acc);
-      for (const L of above) {
-        if (!this.layerShown(L)) continue;
-        this.blendStep(b, acc, other, L, true, mode);
-        [acc, other] = [other, acc];
-      }
-      this.copyInto(acc.texture, [this.aboveC, this.aboveO, this.aboveF][mode]);
+    this.scanStart = this.rasterTick;
+    try {
+      this.rebuildCachesNow();
+    } finally {
+      this.scanStart = null;
     }
-    this.cacheDirty = false;
+  }
+
+  /**
+   * Re-split the caches around the active layer after a selection change (nothing else changed). Moving up the
+   * stack only adds the layers in between to the below cache (the same blend steps a full rebuild would do, so
+   * the result is identical) and rebuilds the above cache; anything else is a full rebuild.
+   */
+  resplit() {
+    if (this.halfDirty.below || this.halfDirty.above) return this.rebuildCaches();
+    const i = this.layers.indexOf(this.splitLayer);
+    const j = this.layers.indexOf(this.active);
+    if (i < 0 || j <= i) return this.rebuildCaches();
+    this.scanStart = this.rasterTick;
+    try {
+      this.splitId = this.activeId;
+      this.chain(this.layers.slice(i, j), [this.belowC, this.belowO, this.belowF], false, null);
+      this.chain(this.layers.slice(j + 1), [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0]);
+    } finally {
+      this.scanStart = null;
+    }
     this.finalDirty = true;
   }
 
+  /** Blend layers in order onto finals (one target per mode); initColor null continues from finals' content. */
+  chain(layers, finals, premul, initColor, rects = null) {
+    // All three maps (colour, finish, effects) advance together layer by layer, so each layer's raster is
+    // needed once per rebuild (a dropped decal raster is redrawn once, not three times).
+    const scratch = [this.chainA, this.chainB, this.tmpRT];
+    const acc = finals.slice();
+    const other = scratch.slice();
+    if (initColor) {
+      for (const mode of [0, 1, 2]) {
+        const c = initColor(mode);
+        this.mats.solid.uniforms.color.value.set(c[0], c[1], c[2], c[3]);
+        this.gpu.run(this.mats.solid, acc[mode], { rects });
+      }
+    }
+    for (const L of layers) {
+      if (!this.layerShown(L)) continue;
+      for (const mode of [0, 1, 2]) {
+        this.blendStep(this.mats.blend, acc[mode], other[mode], L, premul, mode, rects);
+        [acc[mode], other[mode]] = [other[mode], acc[mode]];
+      }
+    }
+    for (const mode of [0, 1, 2]) if (acc[mode] !== finals[mode]) this.copyInto(acc[mode].texture, finals[mode], false, rects);
+  }
+
+  rebuildCachesNow() {
+    this.splitId = this.activeId;
+    this.buildHalf('below');
+    this.buildHalf('above');
+    this.cacheDirty = false;
+    this.halfDirty = { below: false, above: false };
+    this.finalDirty = true;
+  }
+
+  /** Rebuild the cache half / halves marked dirty (split layer unchanged); true = all of it, array = those rects. */
+  rebuildHalves() {
+    const h = this.halfDirty;
+    this.halfDirty = { below: false, above: false };
+    this.scanStart = this.rasterTick;
+    let full = false;
+    try {
+      for (const k of ['below', 'above']) {
+        if (h[k] === true) {
+          this.buildHalf(k);
+          full = true;
+        } else if (h[k]) {
+          // Every layer of the half is redrawn once per rectangle, so keep them few (draw calls cost too).
+          const rects = mergeRectsTo(h[k], 8);
+          const px = rects.reduce((t, r) => t + r[2] * r[3], 0);
+          if (px > 0.6 * this.size * this.size) {
+            this.buildHalf(k); // too scattered: one full pass is cheaper
+            full = true;
+          } else this.buildHalf(k, rects); // the final for these rects is already queued
+        }
+      }
+    } finally {
+      this.scanStart = null;
+    }
+    if (full) this.finalDirty = true;
+  }
+
+  buildHalf(which, rects = null) {
+    const i = this.layers.indexOf(this.splitLayer);
+    if (which === 'below') {
+      this.chain(i < 0 ? [] : this.layers.slice(0, i), [this.belowC, this.belowO, this.belowF], false, (mode) => {
+        const v = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
+        return [v.x, v.y, v.z, 1];
+      }, rects);
+    } else this.chain(i < 0 ? this.layers : this.layers.slice(i + 1), [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0], rects);
+  }
   layerShown(L) {
     if (!L.visible || L.opacity <= 0) return false;
     const base = this.clipBase(L);
     return !(L.clip && base && !base.visible);
   }
 
-  blendStep(b, acc, out, L, premul, mode) {
+  blendStep(b, acc, out, L, premul, mode, rects = null) {
     const base = this.clipBase(L);
     b.uniforms.accTex.value = acc.texture;
     b.uniforms.layerTex.value = L.rt.texture;
@@ -1448,14 +2160,14 @@ export class PaintEngine {
     b.uniforms.finish.value.copy(this.finishVec(L.finish, mode));
     b.uniforms.useClip.value = !!base;
     b.uniforms.clipTex.value = base ? base.rt.texture : this.dummyTex;
-    this.gpu.run(b, out);
+    this.gpu.run(b, out, { rects });
   }
 
   /** Final composite into the given targets (null to skip one). */
-  runFinal(colorTarget, ormTarget, toLinear, fxTarget = null) {
+  runFinal(colorTarget, ormTarget, toLinear, fxTarget = null, rects = null) {
     const f = this.mats.final;
     const u = f.uniforms;
-    const L = this.active;
+    const L = this.splitLayer;
     const s = this.stroke;
     const base = L ? this.clipBase(L) : null;
     u.posTex.value = this.posRT.texture;
@@ -1485,16 +2197,26 @@ export class PaintEngine {
       u.belowTex.value = [this.belowC, this.belowO, this.belowF][mode].texture;
       u.aboveTex.value = [this.aboveC, this.aboveO, this.aboveF][mode].texture;
       u.finish.value.copy(this.finishVec(L ? L.finish : 'gloss', mode));
-      this.gpu.run(f, targets[mode]);
+      this.gpu.run(f, targets[mode], { rects });
     }
   }
 
   /** Call every frame; cheap when nothing changed. */
   update() {
+    if (this.hold) return false; // a batch of changes in progress (plan import): composite once at the end
     if (this.cacheDirty) this.rebuildCaches();
+    else if (this.halfDirty.below || this.halfDirty.above) this.rebuildHalves();
+    if (!this.cacheDirty && this.splitId !== this.activeId && performance.now() >= this.resplitAt) this.resplit();
     if (this.finalDirty) {
       this.runFinal(this.outColor, this.outOrm, true, this.outFx);
       this.finalDirty = false;
+      this.finalRects.length = 0;
+      return true;
+    }
+    if (this.finalRects.length) {
+      // Brush stroke in progress: only the touched sheets changed.
+      this.runFinal(this.outColor, this.outOrm, true, this.outFx, this.finalRects.slice());
+      this.finalRects.length = 0;
       return true;
     }
     return false;
@@ -1503,7 +2225,7 @@ export class PaintEngine {
   // ---------- read-back / export ----------
   /** Final colour (sRGB) and ORM maps as RGBA8 pixel arrays (row 0 = v = 0). */
   readMaps() {
-    if (this.cacheDirty) this.rebuildCaches();
+    this.ensureCaches();
     const c = makeTarget(this.size);
     const o = makeTarget(this.size);
     const x = makeTarget(this.size);
@@ -1523,21 +2245,75 @@ export class PaintEngine {
   }
 
   /** Colour of the finished livery at a UV coordinate (eyedropper). */
-  sampleColor(uv) {
-    if (this.cacheDirty) this.rebuildCaches();
-    const c = makeTarget(this.size);
-    this.runFinal(c, null, false);
-    const px = new Uint8Array(4);
-    const x = THREE.MathUtils.clamp(Math.floor(uv.x * this.size), 0, this.size - 1);
-    const y = THREE.MathUtils.clamp(Math.floor(uv.y * this.size), 0, this.size - 1);
-    this.renderer.readRenderTargetPixels(c, x, y, 1, 1, px);
+  /**
+   * Finished-livery colours at several UVs. With stale caches only the texels read (and the seam texels they
+   * copy from) are composited, exactly as a full rebuild would, and the caches stay marked stale.
+   */
+  sampleColors(uvs) {
+    const size = this.size;
+    const pts = uvs.map((uv) => [THREE.MathUtils.clamp(Math.floor(uv.x * size), 0, size - 1), THREE.MathUtils.clamp(Math.floor(uv.y * size), 0, size - 1)]);
+    if (!pts.length) return [];
+    const stale = this.cacheDirty || this.halfDirty.below || this.halfDirty.above;
+    if (stale) {
+      const rects = [];
+      const pos = new Float32Array(4);
+      const seam = new Float32Array(4);
+      for (const [x, y] of pts) {
+        rects.push([x, y, 1, 1]);
+        this.renderer.readRenderTargetPixels(this.posRT, x, y, 1, 1, pos);
+        if (pos[3] >= 0.5) continue;
+        // Gutter texel: the final pass reads the caches at its seam source (filtered), so composite around that too.
+        this.renderer.readRenderTargetPixels(this.seamRT, x, y, 1, 1, seam);
+        if (seam[3] <= 0.5) continue;
+        const sx = Math.floor(seam[0] * size - 0.5), sy = Math.floor(seam[1] * size - 0.5);
+        const x0 = Math.max(0, sx - 1), y0 = Math.max(0, sy - 1);
+        rects.push([x0, y0, Math.min(size, sx + 3) - x0, Math.min(size, sy + 3) - y0]);
+      }
+      this.scanStart = this.rasterTick;
+      try {
+        if (this.cacheDirty) {
+          this.splitId = this.activeId; // as rebuildCaches would
+          this.buildHalf('below', rects);
+          this.buildHalf('above', rects);
+        } else {
+          if (this.halfDirty.below) this.buildHalf('below', rects);
+          if (this.halfDirty.above) this.buildHalf('above', rects);
+        }
+      } finally {
+        this.scanStart = null;
+      }
+      // Dirty flags stay as they were: the rest of the caches still needs its rebuild.
+    }
+    const c = makeTarget(size);
+    const out = pts.map(([x, y]) => {
+      const px = new Uint8Array(4);
+      this.runFinal(c, null, false, null, [[x, y, 1, 1]]);
+      this.renderer.readRenderTargetPixels(c, x, y, 1, 1, px);
+      return px;
+    });
     c.dispose();
-    return px;
+    return out;
   }
+
+  sampleColor(uv) {
+    return this.sampleColors([uv])[0];
+  }
+
 
   readLayer(layer) {
     const px = new Uint8Array(this.size * this.size * 4);
     this.renderer.readRenderTargetPixels(layer.rt, 0, 0, this.size, this.size, px);
+    return px;
+  }
+
+  /** readLayer without stalling the GPU pipeline (used by save / auto-save). */
+  async readLayerAsync(layer) {
+    const px = new Uint8Array(this.size * this.size * 4);
+    try {
+      await this.renderer.readRenderTargetPixelsAsync(layer.rt, 0, 0, this.size, this.size, px);
+    } catch {
+      return this.readLayer(layer);
+    }
     return px;
   }
 
@@ -1583,6 +2359,11 @@ export class PaintEngine {
     this.stashConcept();
     const all = this.concepts.flatMap((c) => c.layers);
     for (const L of all) {
+      // Decals, patterns and stripes are redrawn at the new size from their settings when needed.
+      if (this.isProcedural(L)) {
+        this.dropRaster(L);
+        continue;
+      }
       const rt = makeTarget(newSize);
       this.mats.transfer.uniforms.src.value = L.rt.texture;
       this.gpu.renderScene(scene, this.gpu.camera, rt, 0x000000, 0);
@@ -1594,10 +2375,17 @@ export class PaintEngine {
 
   disposeLayers() {
     this.stashConcept();
+    const images = new Set();
     for (const c of this.concepts) {
-      for (const L of c.layers) L.rt.dispose();
+      for (const L of c.layers) {
+        this.dropRaster(L);
+        if (L.imageTex) images.add(L.imageTex);
+      }
       for (const e of [...c.undoStack, ...c.redoStack]) e.dispose();
     }
+    // Decal images belong to this project only (they used to stay on the GPU after New / Open).
+    for (const t of images) t.dispose();
+    this.rasterUse.clear();
     this.concepts = [this.makeConcept('Concept A')];
     this.conceptIndex = 0;
     this.layers = [];

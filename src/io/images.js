@@ -39,6 +39,13 @@ async function loadImageElement(bytes, mime) {
  * Returns a THREE.Texture whose .image has width/height.
  */
 export async function textureFromBytes(bytes, mime, svgSize = 2048) {
+  const tex = bitmapTexture(await decodeBitmap(bytes, mime, svgSize));
+  tex.userData.svgSize = svgSize; // saved with the project so it decodes at the same size next time
+  return tex;
+}
+
+/** Decoded image (flipped: row 0 = bottom), SVGs rasterised at svgSize on the long side. */
+export async function decodeBitmap(bytes, mime, svgSize = 2048) {
   if (mime === 'image/svg+xml') bytes = sizedSvg(bytes);
   const img = await loadImageElement(bytes, mime);
   let w = img.naturalWidth || 1024;
@@ -53,8 +60,7 @@ export async function textureFromBytes(bytes, mime, svgSize = 2048) {
     w = Math.round(w * k);
     h = Math.round(h * k);
   }
-  const bmp = await createImageBitmap(img, { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
-  return bitmapTexture(bmp);
+  return createImageBitmap(img, { imageOrientation: 'flipY', premultiplyAlpha: 'none', resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
 }
 
 export function bitmapTexture(bmp) {
@@ -67,6 +73,14 @@ export function bitmapTexture(bmp) {
   tex.magFilter = THREE.LinearFilter;
   tex.anisotropy = 8;
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  // Once the image is on the GPU, free the CPU copy (up to 64 MB for a 4096 px image). Its size stays readable.
+  tex.onUpdate = () => {
+    const im = tex.image;
+    if (im && typeof im.close === 'function') {
+      tex.image = { width: im.width, height: im.height, released: true };
+      im.close();
+    }
+  };
   tex.needsUpdate = true;
   return tex;
 }

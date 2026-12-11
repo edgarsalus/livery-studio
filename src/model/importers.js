@@ -1,8 +1,5 @@
 // Turns CAD / mesh files into a flat list of parts: { name, geometry (indexed, position+normal), color }.
 import * as THREE from 'three';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeVertices, toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 export const QUALITY = {
@@ -34,6 +31,15 @@ function occtWorker() {
     };
   }
   return worker;
+}
+
+/** Load the CAD reader in the background so the first STEP/IGES import doesn't wait for it. */
+export function warmCadReader() {
+  try {
+    occtWorker().postMessage({ warm: true });
+  } catch (err) {
+    console.warn('CAD reader warm-up failed', err);
+  }
 }
 
 function readCad(format, data, quality, onProgress) {
@@ -121,16 +127,19 @@ export async function importModel(file, { quality = 'normal', onProgress } = {})
   }
   const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   if (ext === 'stl') {
+    const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
     const g = new STLLoader().parse(ab);
     g.deleteAttribute('normal');
     return { parts: [{ name: file.name.replace(/\.[^.]+$/, ''), geometry: cleanGeometry(g), color: null }], unitScale: null, format: ext };
   }
   if (ext === 'obj') {
     const text = new TextDecoder().decode(bytes);
+    const { OBJLoader } = await import('three/examples/jsm/loaders/OBJLoader.js');
     const obj = new OBJLoader().parse(text);
     return { parts: partsFromObject(obj), unitScale: null, format: ext };
   }
   if (ext === 'glb' || ext === 'gltf') {
+    const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
     const gltf = await new GLTFLoader().parseAsync(ab, '');
     return { parts: partsFromObject(gltf.scene), unitScale: 1, format: ext };
   }

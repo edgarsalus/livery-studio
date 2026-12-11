@@ -9,7 +9,7 @@ const v3 = (v) => [v.x, v.y, v.z];
 
 export async function saveProject({ parts, engine, swatches, palettes, sourceName, photo = null, rules = null, sheets = null, cockpit = null }) {
   engine.stashConcept();
-  const zip = new JSZip();
+  const zip = new ZipList();
   const meta = {
     app: 'Livery Studio',
     version: PROJECT_VERSION,
@@ -33,7 +33,7 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
     zip.file(dir + 'uv.bin', new Uint8Array(g.getAttribute('uv').array.slice().buffer));
     zip.file(dir + 'index.bin', new Uint8Array(Uint32Array.from(g.index.array).buffer));
     for (const a of ['sheet', 'msheet']) if (g.getAttribute(a)) zip.file(dir + a + '.bin', new Uint8Array(g.getAttribute(a).array.slice().buffer));
-    meta.parts.push({ name: p.name, paintable: p.paintable !== false, visible: p.visible !== false, color: p.color || null });
+    meta.parts.push({ name: p.name, cadName: p.cadName || null, paintable: p.paintable !== false, visible: p.visible !== false, color: p.color || null });
   });
   for (const c of engine.concepts) {
     const cm = { id: c.id, name: c.name, base: c.base, activeId: c.activeId, votes: c.votes || 0, scheme: c.scheme, plan: c.plan || null, layers: [] };
@@ -46,11 +46,12 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
         const d = L.decal;
         entry.decal = { ...d, center: v3(d.center), dir: v3(d.dir), up: v3(d.up) };
       } else if (L.type === 'paint') {
-        const px = engine.readLayer(L);
-        zip.file(`layers/${L.id}.png`, await pixelsToPng(px, engine.size, engine.size));
+        const size = engine.size;
+        const px = engine.readLayerAsync ? await engine.readLayerAsync(L) : engine.readLayer(L);
+        zip.file(`layers/${L.id}.png`, await pixelsToPng(px, size, size));
       }
       if (L.image) {
-        entry.image = { name: L.image.name, mime: L.image.mime, file: `images/${L.id}` };
+        entry.image = { name: L.image.name, mime: L.image.mime, file: `images/${L.id}`, svgSize: (L.imageTex && L.imageTex.userData.svgSize) || null };
         zip.file(`images/${L.id}`, L.image.bytes);
       }
       cm.layers.push(entry);
@@ -62,7 +63,52 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
     zip.file('photo/backdrop', photo.bytes);
   }
   zip.file('project.json', JSON.stringify(meta, null, 2));
-  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+  return zip.generate({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+}
+
+/** Files for a zip; generate() compresses them in a worker (same JSZip, same output), or here if workers fail. */
+class ZipList {
+  constructor() {
+    this.files = [];
+  }
+  file(name, data) {
+    this.files.push([name, data, Date.now()]);
+  }
+  async generate(options) {
+    try {
+      return await zipInWorker(this.files, options);
+    } catch (err) {
+      console.warn('Zip worker unavailable, packing on the main thread', err);
+      const zip = new JSZip();
+      for (const [name, data, date] of this.files) zip.file(name, data, { date: new Date(date) });
+      return zip.generateAsync(options);
+    }
+  }
+}
+
+let zipWorker = null;
+let zipSeq = 0;
+const zipWaiting = new Map();
+function zipInWorker(files, options) {
+  if (!zipWorker) {
+    zipWorker = new Worker(new URL('./zip.worker.js', import.meta.url), { type: 'module' });
+    zipWorker.onmessage = (e) => {
+      const w = zipWaiting.get(e.data.id);
+      zipWaiting.delete(e.data.id);
+      if (w) e.data.error ? w.reject(new Error(e.data.error)) : w.resolve(e.data.out);
+    };
+    zipWorker.onerror = (e) => {
+      for (const w of zipWaiting.values()) w.reject(new Error(e.message || 'zip worker failed'));
+      zipWaiting.clear();
+      zipWorker = null;
+    };
+  }
+  const id = ++zipSeq;
+  return new Promise((resolve, reject) => {
+    zipWaiting.set(id, { resolve, reject });
+    // Copies (not transfers) so the caller's buffers stay usable.
+    zipWorker.postMessage({ id, files, options });
+  });
 }
 
 /** Parse a project zip. Returns {meta, parts, layerPngs: Map(id->bytes), images: Map(id->bytes)}; meta.concepts always set. */

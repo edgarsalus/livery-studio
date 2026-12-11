@@ -1,11 +1,14 @@
 // Livery Studio — application controller: UI, tools, model pipeline, files.
 import * as THREE from 'three';
+import { firstHit } from './model/pick.js';
 import { Viewport, VIEWS_2D } from './viewport.js';
 import { PaintEngine, FINISHES, PATTERNS } from './paint/engine.js';
 import { rgbToHex } from './paint/gpu.js';
-import { importModel } from './model/importers.js';
+import { importModel, warmCadReader } from './model/importers.js';
 import { normalizeParts, partsBox, applyMatrix } from './model/orient.js';
-import { unwrapParts } from './model/unwrap.js';
+import { recognizeParts } from './model/recognize.js';
+import { unwrapPartsParallel, warmPrepPool } from './model/prepPool.js';
+import { prepKey, getPrepared, putPrepared } from './io/prepCache.js';
 import { detectCockpit, cockpitOutline, cockpitText, cockpitWarnings } from './model/cockpit.js';
 import { buildDemoCar, loadDemoCar } from './model/demoCar.js';
 import { loadRuleSettings, saveRuleSettings, stickerZone, checkLivery, rulesText, ELECTRICAL_SYMBOL_SVG, NUMBER, renderPlateCanvas, flatShare } from './rules/fsae.js';
@@ -13,10 +16,7 @@ import * as files from './io/files.js';
 import { textureFromBytes, mimeFor, renderTextCanvas, canvasToPngBytes, bitmapTexture, pngToLayerTexture } from './io/images.js';
 import { exportGlb, exportTextures } from './io/export.js';
 import { saveProject, readProject } from './io/project.js';
-import { encodeVideo } from './io/video.js';
-import { blenderScript, BLENDER_README } from './io/blender.js';
 import { LiveLink } from './io/livelink.js';
-import BLENDER_ADDON from '../blender/livery_studio_link.py?raw';
 import { PALETTES, SLOTS, TEMPLATES } from './ui/templates.js';
 import { storeGet, storePut, storeDelete, storeAll } from './io/store.js';
 import { team as cloud } from './io/backend.js';
@@ -25,7 +25,16 @@ import { planInstructions, refinePrompt, parsePlan, applyPlan, artViews, viewUV 
 import { viewFrame, shapeMask } from './ui/shapes.js';
 import { computePanels, panelWorld, panelFrame, panelOutline, panelLocal } from './model/panels.js';
 import { SheetEditor, listSheets, svgColors, swapSvgColor } from './ui/sheetEditor.js';
-import { wrapTemplates } from './io/wrapExport.js';
+
+// Rarely used tools load the first time they are needed, which keeps start-up light.
+const once = (load) => {
+  let p = null;
+  return () => (p ||= load().catch((err) => ((p = null), Promise.reject(err))));
+};
+const loadVideo = once(() => import('./io/video.js'));
+const loadBlender = once(() => import('./io/blender.js'));
+const loadAddon = once(() => import('../blender/livery_studio_link.py?raw').then((m) => m.default));
+const loadWrapExport = once(() => import('./io/wrapExport.js'));
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
@@ -139,6 +148,20 @@ class App {
     files.getPendingOpen().then((p) => p && this.openProjectPath(p));
     window.__app = this; // handy for debugging from DevTools
     window.__THREE = THREE;
+    this.warmUp();
+  }
+
+  /** Get slow first-time work out of the way while the app sits idle after start-up. */
+  warmUp() {
+    whenIdle(() => this.engine.warmShaders(), 300);
+    whenIdle(() => warmPrepPool(), 900);
+    // Desktop: load the CAD reader too (the web version loads it when Import is clicked, to save the download).
+    if (files.isDesktop) whenIdle(() => warmCadReader(), 1800);
+    // Web version (GitHub Pages): keep the app on this device so the next visit loads from disk.
+    const ownSite = location.protocol === 'https:' || location.hostname === 'localhost';
+    if (!files.isDesktop && !files.isWeb && ownSite && 'serviceWorker' in navigator && import.meta.env.PROD) {
+      whenIdle(() => navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('Offline cache unavailable', err)), 2500);
+    }
   }
 
   // ------------------------------------------------------------------ status / busy
@@ -277,7 +300,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.3.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.5.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -433,49 +456,92 @@ class App {
   // ------------------------------------------------------------------ model pipeline
   async importCad() {
     if (!(await this.confirmDiscard())) return;
+    warmCadReader(); // starts loading the CAD reader while the file dialog is open
     const file = await files.openFile('model');
     if (!file) return;
     await this.withBusy(`Importing ${file.name}…`, async () => {
+      const t0 = performance.now();
       const quality = $('#importQuality').value;
+      const size = Number($('#atlasSize').value);
+      // Same file + same settings as a recent import: reuse the prepared car (geometry only, the livery starts blank).
+      const recognize = $('#recognizeParts') ? $('#recognizeParts').checked : true;
+      const key = await prepKey(file.data, { name: file.name.toLowerCase().replace(/^.*\./, ''), quality, size, recognize }).catch(() => null);
+      const cached = key ? await getPrepared(key) : null;
+      if (cached) {
+        await this.setupModel(cached.parts, 1, file.name, { prepared: cached.stats });
+        this.status(`Opened ${file.name} from the prepared-car cache (${Math.round(performance.now() - t0)} ms): ${cached.parts.length} parts.`);
+        return;
+      }
       const res = await importModel(file, { quality, onProgress: (t) => ($('#busyText').textContent = t) });
       if (!res.parts.length) throw new Error('No geometry found in this file.');
       $('#busyText').textContent = 'Building paint layout…';
       await nextFrame();
-      this.setupModel(res.parts, res.unitScale, file.name);
-      this.status(`Imported ${file.name}: ${res.parts.length} parts. Check the orientation in the Paint 2D side view (nose should point left in the Left view).`);
+      await this.setupModel(res.parts, res.unitScale, file.name, { cacheKey: key, recognize });
+      const r = this.recognition;
+      const paint = this.parts.filter((p) => p.paintable !== false).length;
+      const found = r ? ` Recognised ${paint} paintable parts${r.wheels ? `, ${r.wheels} wheels` : ''} and ${r.unpainted} groups that get no livery (${this.parts.filter((p) => p.paintable === false).map((p) => p.name.toLowerCase()).join(', ') || 'none'}); check them in the Car tab.` : '';
+      this.status(`Imported ${file.name}: ${this.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s.${found} Nose should point left in the Left view.`);
     });
   }
 
   async loadDemo() {
     if (!(await this.confirmDiscard())) return;
     await this.withBusy('Building demo car…', async () => {
-      const real = await loadDemoCar();
-      this.setupModel(real || buildDemoCar(), 1, real ? 'Demo car (ARG27)' : 'Demo car');
+      const size = Number($('#atlasSize').value);
+      const key = `demo-arg27|${size}`;
+      const cached = await getPrepared(key);
+      if (cached) {
+        await this.setupModel(cached.parts, 1, 'Demo car (ARG27)', { prepared: cached.stats });
+      } else {
+        const real = await loadDemoCar();
+        await this.setupModel(real || buildDemoCar(), 1, real ? 'Demo car (ARG27)' : 'Demo car', { cacheKey: real ? key : null });
+      }
       this.status('Demo car loaded. Paint with the left mouse button, orbit with the middle or right button.');
     });
   }
 
-  /** Fresh model: orient, mark small parts as unpainted, unwrap, reset layers. */
-  setupModel(parts, unitScale, sourceName) {
+  /**
+   * Fresh model: orient, mark small parts as unpainted, unwrap, reset layers.
+   * opts.prepared = stats of a car that is already prepared (from the cache); opts.cacheKey = store the result.
+   */
+  async setupModel(parts, unitScale, sourceName, opts = {}) {
     if (this.team) this.team.detach();
-    normalizeParts(parts, unitScale);
-    const box = partsBox(parts);
-    const carLen = box.getSize(new THREE.Vector3()).length();
-    for (const p of parts) {
-      p.visible = true;
-      if (p.paintable === undefined) {
-        p.geometry.computeBoundingBox();
-        const diag = p.geometry.boundingBox.getSize(new THREE.Vector3()).length();
-        // Bolts, brackets and other small hardware don't need texture space.
-        p.paintable = parts.length === 1 || diag > carLen * 0.06;
-      }
-    }
     const size = Number($('#atlasSize').value);
-    this.stats = unwrapParts(parts, size);
+    this.recognition = null;
+    if (opts.prepared) {
+      this.stats = opts.prepared;
+      this.recognition = this.stats.recognition || null;
+    } else {
+      normalizeParts(parts, unitScale);
+      if (opts.recognize) {
+        // Imported CAD: find wheels, suspension, driver, wings, body... and name them like the demo car.
+        $('#busyText').textContent = 'Recognising car parts…';
+        await nextFrame();
+        const rec = recognizeParts(parts);
+        parts = rec.parts;
+        this.recognition = rec.report;
+      }
+      const box = partsBox(parts);
+      const carLen = box.getSize(new THREE.Vector3()).length();
+      for (const p of parts) {
+        p.visible = true;
+        if (p.paintable === undefined) {
+          p.geometry.computeBoundingBox();
+          const diag = p.geometry.boundingBox.getSize(new THREE.Vector3()).length();
+          // Bolts, brackets and other small hardware don't need texture space.
+          p.paintable = parts.length === 1 || diag > carLen * 0.06;
+        }
+      }
+      const busy = (t) => ($('#busyText').textContent = t);
+      this.stats = await unwrapPartsParallel(parts, size, busy);
+      if (this.recognition) this.stats.recognition = this.recognition;
+      if (opts.cacheKey) putPrepared(opts.cacheKey, parts, this.stats);
+    }
     this.parts = parts;
     this.sourceName = sourceName;
     this.projectPath = null;
-    this.cockpit = null; // found again on the new car
+    // Found again on the new car; a closed car (GT, touring) has no driver's opening to keep clear.
+    this.cockpit = this.recognition && this.recognition.closed ? { found: false, clear: true, centre: [0, 0], half: [0.2, 0.2], rim: 99 } : null;
     this.engine.disposeLayers();
     if (this.engine.size !== size) {
       this.engine.allocAtlas(size);
@@ -495,6 +561,18 @@ class App {
     this.syncBase();
   }
 
+  /**
+   * Decode size for an SVG saved before 1.4.1 (which didn't record it): what the AI plan import used when it made
+   * the layer (2.5x the sheet's texel size for sheet art), else the old fixed sizes.
+   */
+  legacySvgSize(m, sheets, atlasSize) {
+    if (m.kind !== 'art') return 2048;
+    const ref = m.decal && m.decal.sheet;
+    const sh = ref && sheets && (sheets.find((x) => x.id === ref.id) || sheets.find((x) => x.name === ref.name));
+    if (sh && sh.texelsPerMM) return Math.min(4096, Math.max(1024, Math.ceil(Math.max(sh.w, sh.h) * sh.texelsPerMM * 2.5)));
+    return 4096;
+  }
+
   get sheets() {
     return (this.stats && this.stats.sheets) || [];
   }
@@ -509,19 +587,21 @@ class App {
     this.updateModelInfo();
     this.highlightPart(-1, { fromLink: true });
     this.liveLink.modelChanged();
+    whenIdle(() => this.viewport.warmShaders(), 100);
+    whenIdle(() => this.engine.prepareStrokeRegions(), 400);
   }
 
   /** Re-pack the UV atlas (paintable parts or resolution changed) and carry the paint over. */
   async relayout(newSize) {
     await this.withBusy('Re-packing texture layout…', async () => {
-      this.relayoutNow(newSize);
+      await this.relayoutNow(newSize);
       this.setDirty(true);
     });
   }
 
-  relayoutNow(newSize) {
+  async relayoutNow(newSize) {
     const old = this.parts.map((p) => ({ geo: p.geometry, paintable: p.paintable }));
-    this.stats = unwrapParts(this.parts, newSize);
+    this.stats = await unwrapPartsParallel(this.parts, newSize, (t) => ($('#busyText').textContent = t));
     const pairs = this.parts.map((p, i) => (old[i].paintable && p.paintable ? { oldGeo: old[i].geo, newGeo: p.geometry } : {}));
     this.engine.transferLayout(pairs, newSize);
     if (this.engine.size !== newSize) {
@@ -721,6 +801,7 @@ class App {
       const res = await L.start();
       if (res.error) return this.status(`Live link could not start: ${res.error}`);
     }
+    const BLENDER_ADDON = await loadAddon();
     let res = await window.native.liveLink.openBlender(BLENDER_ADDON, L.port);
     if (res.error) {
       const r = await files.confirmDialog(`Blender wasn't found on this computer. Point Livery Studio to blender.exe (or Blender.app) now?`, ['Locate Blender…', 'Cancel']);
@@ -731,7 +812,7 @@ class App {
   }
 
   async saveBlenderAddon() {
-    const p = await files.saveFile({ kind: 'py', defaultName: 'livery_studio_link.py', data: new TextEncoder().encode(BLENDER_ADDON) });
+    const p = await files.saveFile({ kind: 'py', defaultName: 'livery_studio_link.py', data: new TextEncoder().encode(await loadAddon()) });
     if (p) this.status('Saved the Blender add-on. In Blender: Edit > Preferences > Add-ons > Install from Disk, then tick "Livery Studio Link".');
   }
 
@@ -740,7 +821,9 @@ class App {
     ul.innerHTML = '';
     this.parts.forEach((p, i) => {
       const li = document.createElement('li');
-      li.innerHTML = `<input type="checkbox" title="Paintable" ${p.paintable ? 'checked' : ''}/><span class="vis ${p.visible === false ? 'off' : ''}" title="Show/hide">👁</span><span class="pname" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>`;
+      const tip = `${p.name}${p.cadName && p.cadName !== p.name ? `\nFrom CAD: ${p.cadName}` : ''}\nDouble-click to rename`;
+      li.innerHTML = `<input type="checkbox" title="Paintable" ${p.paintable ? 'checked' : ''}/><span class="vis ${p.visible === false ? 'off' : ''}" title="Show/hide">👁</span><span class="pname" title="${escapeHtml(tip)}">${escapeHtml(p.name)}</span>`;
+      li.querySelector('.pname').ondblclick = (e) => this.renamePartInline(i, e.target);
       li.querySelector('input').onchange = (e) => {
         p.paintable = e.target.checked;
         this.relayout(this.engine.size);
@@ -756,6 +839,52 @@ class App {
       ul.appendChild(li);
     });
     $('#atlasSize').value = String(this.engine.size);
+  }
+
+  /** Rename a part in place (parts list): its wrap sheets, panels and the AI instructions follow the new name. */
+  renamePartInline(i, span) {
+    const p = this.parts[i];
+    if (!p) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = p.name;
+    input.className = 'pname-edit';
+    span.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim().slice(0, 60);
+      if (ok && name && name !== p.name) {
+        if (this.parts.some((q, j) => j !== i && q.name === name)) this.status(`Another part is already called "${name}".`);
+        else this.renamePart(i, name);
+      }
+      this.renderParts();
+    };
+    input.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    };
+    input.onblur = () => finish(true);
+  }
+
+  renamePart(i, name) {
+    const p = this.parts[i];
+    const old = p.name;
+    p.name = name;
+    for (const sh of this.sheets) {
+      if (sh.partIndex !== i) continue;
+      sh.part = name;
+      if (sh.name.startsWith(`${old} / `)) sh.name = `${name} / ${sh.name.slice(old.length + 3)}`;
+    }
+    this.panelCache = null;
+    this.getPanels();
+    this.liveLink.modelChanged();
+    this.setDirty(true);
+    this.status(`Renamed "${old}" to "${name}".${/\b(L|R)\b/.test(old) !== /\b(L|R)\b/.test(name) ? ' Mirroring finds the twin part by shape, so it keeps working.' : ''}`);
   }
 
   // ------------------------------------------------------------------ project files
@@ -843,17 +972,15 @@ class App {
           if (m.image && images.has(m.id)) {
             const bytes = images.get(m.id);
             L.image = { name: m.image.name, mime: m.image.mime, bytes };
-            L.imageTex = await textureFromBytes(bytes, m.image.mime, m.kind === 'art' ? 4096 : 2048);
+            L.imageTex = await textureFromBytes(bytes, m.image.mime, m.image.svgSize || this.legacySvgSize(m, sheets || meta.sheets, meta.atlasSize));
           }
           c.layers.push(L);
+          // Decals, patterns and stripes draw themselves when first needed (only paint layers are stored as images).
           if (m.type === 'decal' && m.decal) {
             const d = m.decal;
             L.decal = { ...d, center: new THREE.Vector3(...d.center), dir: new THREE.Vector3(...d.dir), up: new THREE.Vector3(...d.up) };
-            E.renderDecal(L);
-          } else if (m.type === 'pattern') {
-            E.renderPattern(L);
-          } else if (m.type === 'stripe') {
-            E.renderStripe(L);
+          } else if (m.type === 'pattern' || m.type === 'stripe') {
+            // nothing to load
           } else if (layerPngs.has(m.id)) {
             const tex = await pngToLayerTexture(layerPngs.get(m.id));
             E.copyInto(tex, L.rt);
@@ -868,7 +995,7 @@ class App {
       E.switchConcept(Math.min(meta.conceptIndex || 0, concepts.length - 1));
       E.clearHistory();
       // Projects from before wrap sheets: unroll the car now and carry the paint over.
-      if (!sheets) this.relayoutNow(meta.atlasSize);
+      if (!sheets) await this.relayoutNow(meta.atlasSize);
       this.hasModel = true;
       this.projectPath = file.path || null;
       if (photoBytes) {
@@ -939,7 +1066,7 @@ class App {
           const [x, y, w, h] = L.decal.sheet.vb;
           return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
         });
-      const data = await wrapTemplates({
+      const data = await (await loadWrapExport()).wrapTemplates({
         engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed,
         project: `${this.baseName()} · ${this.engine.concept.name}`, vectorFor,
         onProgress: (f, name) => this.busy(`Rendering ${name}…`, f),
@@ -991,7 +1118,7 @@ class App {
           const [x, y, w, h] = L.decal.sheet.vb;
           return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
         });
-      const tpl = await wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
+      const tpl = await (await loadWrapExport()).wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
       const zip = await JSZip.loadAsync(tpl);
       const proof = await this.proofSheetBytes((f, name) => this.busy(`Proof sheet: ${name}…`, 0.6 + f * 0.35));
       if (proof) zip.file('sponsor-proof.pdf', proof.pdf);
@@ -1064,6 +1191,7 @@ class App {
     if (!this.requireModel()) return;
     await this.withBusy(open ? 'Preparing Blender scene…' : 'Exporting Blender scene…', async () => {
       const glb = await exportGlb(this.parts, this.engine);
+      const { blenderScript, BLENDER_README } = await loadBlender();
       const enc = new TextEncoder();
       const script = blenderScript({ lighting: this.viewport.lighting === 'photo' ? 'track' : this.viewport.lighting, carName: `${this.baseName()} – ${this.engine.concept.name}` });
       const list = [
@@ -1121,6 +1249,7 @@ class App {
     const fps = 30;
     const frames = seconds * fps;
     const res = await this.withBusy('Rendering turntable…', async () => {
+      const { encodeVideo } = await loadVideo();
       return encodeVideo({
         width: w,
         height: h,
@@ -1938,7 +2067,11 @@ class App {
     }
     const n = mode === 'update' ? 1 : plan.concepts.length;
     const before = this.engine.concepts.length;
-    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => applyPlan(this, plan, { mode }));
+    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => {
+      // Composite once at the end, not after every layer the plan adds.
+      this.engine.hold++;
+      return applyPlan(this, plan, { mode }).finally(() => this.engine.hold--);
+    });
     if (!res) return;
     try {
       this.engine.stashConcept();
@@ -1975,7 +2108,7 @@ class App {
     const dir = new THREE.Vector3();
     F.cam.getWorldDirection(dir);
     const ray = new THREE.Raycaster(origin, dir);
-    const hit = ray.intersectObjects(this.viewport.paintMeshes, false)[0];
+    const hit = firstHit(ray, this.viewport.paintMeshes);
     if (!hit) return null;
     const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
     if (n.dot(dir) > 0) n.negate();
@@ -2017,7 +2150,7 @@ class App {
     for (let r = 0; r <= 0.12; r += 0.02) {
       for (const [dx, dy] of r ? [[0, -r], [0, r], [-r, 0], [r, 0]] : [[0, 0]]) {
         const o = panelWorld(P, x + dx * P.wMM, y + dy * P.hMM).addScaledVector(P.n, 0.5);
-        const hit = new THREE.Raycaster(o, dir).intersectObject(mesh, false)[0];
+        const hit = firstHit(new THREE.Raycaster(o, dir), [mesh]);
         if (hit) return { center: hit.point.clone(), dir, up: P.y.clone(), partIndex: P.partIndex };
       }
     }
@@ -2445,8 +2578,8 @@ class App {
         const out = [];
         for (let x = box.max.x - size.x * 0.25; x > box.min.x + size.x * 0.25; x -= 0.04) {
           for (let y = box.min.y + size.y * 0.15; y < box.min.y + size.y * 0.6; y += 0.03) {
-            const hit = new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir).intersectObjects(this.viewport.allMeshes.filter((m) => m.visible), false)[0];
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             const flat = flatShare(this.viewport, place, dims);
             if (flat > 0.9) out.push({ place, score: flat + y * 0.2 - Math.abs(x - (box.min.x + box.max.x) / 2) * 0.1 });
@@ -2460,7 +2593,7 @@ class App {
       const xStart = zone ? zone.x0 - 0.16 : box.max.x - size.x * 0.15;
       for (let k = 0; k < 16; k++) {
         const x = xStart - k * 0.04;
-        const hit = new THREE.Raycaster(new THREE.Vector3(x, box.max.y + 1, 0), new THREE.Vector3(0, -1, 0)).intersectObjects(this.viewport.paintMeshes, false)[0];
+        const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, box.max.y + 1, 0), new THREE.Vector3(0, -1, 0)), this.viewport.paintMeshes);
         if (!hit) continue;
         const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
         if (n.y < 0.4) continue;
@@ -2514,8 +2647,8 @@ class App {
         const target = plateL ? plateL.decal.center.x - (plateL.decal.width + width) / 2 - 0.08 : (box.min.x + box.max.x) / 2 - 0.3;
         for (let x = box.min.x + size.x * 0.15; x < box.max.x - size.x * 0.3; x += 0.04) {
           for (let y = box.min.y + size.y * 0.12; y < box.min.y + size.y * 0.5; y += 0.03) {
-            const hit = new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir).intersectObjects(this.viewport.allMeshes.filter((m) => m.visible), false)[0];
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             // Keep clear of numbers and logos already on this side.
             const clash = avoid.some((L) => Math.abs(L.decal.center.x - x) < (L.decal.width + width) / 2 + 0.03 && Math.abs(L.decal.center.y - y) < (L.decal.width * L.decal.aspect + imgH) / 2 + 0.03);
@@ -2569,8 +2702,8 @@ class App {
       // Highest point of the body side near the hoop: roughly the driver's shoulder height.
       for (let y = box.max.y; y > box.min.y; y -= 0.02) {
         const ray = new THREE.Raycaster(new THREE.Vector3(hx + dx, y, sz * (box.max.z + 1)), new THREE.Vector3(0, 0, -sz));
-        const hit = ray.intersectObjects(this.viewport.paintMeshes, false)[0];
-        if (!hit || !/monocoque|engine|sidepod|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+        const hit = firstHit(ray, this.viewport.paintMeshes);
+        if (!hit || !/monocoque|engine|sidepod|cover|body|tub|door|fender|bonnet|quarter/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
         const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
         if (Math.abs(n.z) < 0.5) continue;
         const L = this.engine.addDecalLayer({ name: `Electrical symbol (${side})`, image: { name: 'electrical-symbol.svg', mime, bytes }, imageTex, center: hit.point.clone().add(new THREE.Vector3(0, -0.06, 0)), dir: new THREE.Vector3(0, 0, -sz), up: new THREE.Vector3(0, 1, 0), width: 0.1, kind: 'image' });
@@ -3058,34 +3191,88 @@ class App {
   }
 
   renderLayers() {
+    // Patch the list in place: only rows whose content changed are rewritten (big projects have many layers).
     const ul = $('#layerList');
-    ul.innerHTML = '';
     const layers = [...this.engine.layers].reverse();
-    if (!layers.length) ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
-    for (const L of layers) {
-      const li = document.createElement('li');
-      if (L.id === this.engine.activeId) li.classList.add('sel');
-      const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
-      li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
-      li.onclick = () => this.engine.selectLayer(L.id);
-      li.querySelector('.eye').onclick = (e) => {
-        e.stopPropagation();
-        this.engine.setLayerProps(L, { visible: !L.visible });
-      };
-      li.querySelector('.name').ondblclick = (e) => {
-        e.stopPropagation();
-        this.inlineRename(e.target, L.name, (v) => (v !== L.name ? this.engine.setLayerProps(L, { name: v }) : this.renderLayers()));
-      };
-      ul.appendChild(li);
+    if (!this.layerRows) this.layerRows = new Map();
+    const rows = this.layerRows;
+    if (!layers.length) {
+      rows.clear();
+      ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
+    } else {
+      const empty = ul.querySelector('.empty');
+      if (empty) empty.remove();
+      const live = new Set();
+      layers.forEach((L, i) => {
+        live.add(L.id);
+        let li = rows.get(L.id);
+        if (!li) {
+          li = document.createElement('li');
+          li.onclick = () => this.engine.selectLayer(li.layer.id);
+          rows.set(L.id, li);
+        }
+        li.layer = L;
+        li.classList.toggle('sel', L.id === this.engine.activeId);
+        const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
+        const sig = `${L.visible}|${L.clip}|${kind}|${L.locked}|${L.name}`;
+        if (li.sig !== sig) {
+          li.sig = sig;
+          li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
+          li.querySelector('.eye').onclick = (e) => {
+            e.stopPropagation();
+            this.engine.setLayerProps(li.layer, { visible: !li.layer.visible });
+          };
+          li.querySelector('.name').ondblclick = (e) => {
+            e.stopPropagation();
+            const M = li.layer;
+            this.inlineRename(e.target, M.name, (v) => (v !== M.name ? this.engine.setLayerProps(M, { name: v }) : ((li.sig = null), this.renderLayers())));
+          };
+        }
+        if (ul.children[i] !== li) ul.insertBefore(li, ul.children[i] || null);
+      });
+      for (const [id, li] of rows) if (!live.has(id)) { li.remove(); rows.delete(id); }
     }
-    this.renderLayerProps();
+    // While a slider or colour picker in the layer panel is being dragged, the panel already shows the value:
+    // rebuilding it would cost a full panel per frame (and lose the drag). It is refreshed when the drag ends.
+    if (this.propsLive()) this.propsStale = true;
+    else this.renderLayerProps();
     this.updateModeUi();
+  }
+
+  propsLive() {
+    const box = $('#layerProps');
+    if (!this.propsHooked) {
+      this.propsHooked = true;
+      box.addEventListener('pointerdown', () => (this.propsDrag = true));
+      const end = () => {
+        if (!this.propsDrag) return;
+        this.propsDrag = false;
+        if (this.propsStale) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      };
+      window.addEventListener('pointerup', end);
+      window.addEventListener('pointercancel', end);
+      box.addEventListener('focusout', () => {
+        if (this.propsStale && !this.propsDrag) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      });
+    }
+    const a = document.activeElement;
+    const inBox = a && box.contains(a);
+    if (this.propsDrag && inBox) return true;
+    return !!(inBox && a.type === 'color' && this.engine.active && box.dataset.layer === this.engine.active.id);
   }
 
   renderLayerProps() {
     const box = $('#layerProps');
     const L = this.engine.active;
     box.innerHTML = '';
+    box.dataset.layer = L ? L.id : '';
+    this.propsStale = false;
     if (!L) {
       box.innerHTML = '<span class="muted full">Select a layer.</span>';
       return;
@@ -3135,9 +3322,9 @@ class App {
     row('Lock', check(L.locked, (v) => this.engine.setLayerProps(L, { locked: v }), ' Locked'));
 
     // Vector artwork stays editable: its colours, and the shapes themselves in the sheet editor.
-    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? new TextDecoder().decode(L.image.bytes) : null;
+    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? svgInfo(L.image.bytes).text : null;
     if (svgText) {
-      const cols = svgColors(svgText);
+      const cols = svgInfo(L.image.bytes).colors;
       if (cols.length) {
         const chips = document.createElement('div');
         chips.className = 'color-chips';
@@ -3736,13 +3923,30 @@ function loadJson(key, fallback) {
   return JSON.parse(JSON.stringify(fallback));
 }
 
+/** Run fn after `delay` ms, once the browser is idle. */
+function whenIdle(fn, delay = 0) {
+  setTimeout(() => (window.requestIdleCallback ? requestIdleCallback(() => fn(), { timeout: 2000 }) : fn()), delay);
+}
+
 function saveJson(key, v) {
   localStorage.setItem(key, JSON.stringify(v));
 }
 
 try {
-  new App();
+  window.__liveryApp = new App(); // handle for automated tests
 } catch (err) {
   console.error(err);
   document.body.innerHTML = `<div style="padding:40px;color:#fff;font-family:sans-serif"><h2>Livery Studio could not start</h2><p>${escapeHtml(err.message || err)}</p><p>A GPU with WebGL 2 support is required.</p></div>`;
+}
+
+/** Decoded SVG text and its colours, cached per image (the layer panel is rebuilt often). */
+const svgInfoCache = new WeakMap();
+function svgInfo(bytes) {
+  let v = svgInfoCache.get(bytes);
+  if (!v) {
+    const text = new TextDecoder().decode(bytes);
+    v = { text, colors: svgColors(text) };
+    svgInfoCache.set(bytes, v);
+  }
+  return v;
 }
