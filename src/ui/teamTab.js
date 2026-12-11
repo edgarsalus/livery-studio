@@ -582,7 +582,7 @@ export class TeamTab {
           skipped++;
           continue;
         }
-        const L = E.newLayer({ name: m.name, type: m.type, kind: m.kind || undefined, visible: m.visible, opacity: m.opacity, finish: m.finish, locked: m.locked, clip: !!m.clip, text: m.text || undefined, pattern: m.pattern || undefined, stripe: m.stripe || undefined });
+        const L = E.newLayer({ name: m.name, type: m.type, kind: m.kind || undefined, visible: m.visible, opacity: m.opacity, finish: m.finish, blend: m.blend || 'normal', locked: m.locked, clip: !!m.clip, text: m.text || undefined, pattern: m.pattern || undefined, stripe: m.stripe || undefined });
         if (m.image && images.has(m.id)) {
           const b = images.get(m.id);
           L.image = { name: m.image.name, mime: m.image.mime, bytes: b };

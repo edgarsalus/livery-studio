@@ -22,7 +22,10 @@ export const PATTERNS = [
   { id: 'gradient', kind: 0, label: 'Gradient' },
   { id: 'stripes', kind: 1, label: 'Stripes' },
   { id: 'pinstripe', kind: 8, label: 'Pinstripes' },
-  { id: 'carbon', kind: 2, label: 'Carbon weave' },
+  { id: 'carbon', kind: 2, label: 'Carbon twill (2x2)' },
+  { id: 'carbon-plain', kind: 15, label: 'Carbon plain weave' },
+  { id: 'carbon-forged', kind: 16, label: 'Forged carbon' },
+  { id: 'carbon-ud', kind: 17, label: 'Carbon unidirectional' },
   { id: 'checker', kind: 3, label: 'Checker' },
   { id: 'hex', kind: 4, label: 'Hexagons' },
   { id: 'chevron', kind: 6, label: 'Chevrons' },
@@ -31,13 +34,55 @@ export const PATTERNS = [
   { id: 'halftone', kind: 5, label: 'Halftone fade' },
   { id: 'pixels', kind: 11, label: 'Pixel fade' },
   { id: 'speed', kind: 10, label: 'Speed lines' },
+  { id: 'topo', kind: 12, label: 'Topographic lines' },
+  { id: 'camo', kind: 13, label: 'Camo' },
+  { id: 'waves', kind: 14, label: 'Flow lines' },
 ];
+
+/** Layer blend modes (colour only; the finish underneath is kept). Index = shader id. */
+export const BLEND_MODES = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'multiply', label: 'Multiply' },
+  { id: 'screen', label: 'Screen' },
+  { id: 'overlay', label: 'Overlay' },
+  { id: 'soft-light', label: 'Soft light' },
+  { id: 'hard-light', label: 'Hard light' },
+  { id: 'add', label: 'Add (glow)' },
+  { id: 'darken', label: 'Darken' },
+  { id: 'lighten', label: 'Lighten' },
+  { id: 'difference', label: 'Difference' },
+];
+export function blendIndex(L) {
+  const i = BLEND_MODES.findIndex((b) => b.id === (L && L.blend));
+  return i < 0 ? 0 : i;
+}
+
+/** Default decal effects: keyline outline and drop shadow (sizes in mm). */
+export const DECAL_FX = { outline: { on: false, width: 4, color: '#ffffff' }, shadow: { on: false, x: 4, y: 4, blur: 4, color: '#000000', opacity: 0.6 } };
+export function decalFx(d) {
+  const f = (d && d.fx) || {};
+  return { outline: { ...DECAL_FX.outline, ...(f.outline || {}) }, shadow: { ...DECAL_FX.shadow, ...(f.shadow || {}) } };
+}
+/** How far (mm) a decal's effects reach past its artwork. */
+export function fxReachMM(d) {
+  const f = decalFx(d);
+  let r = 0;
+  if (f.outline.on) r = Math.max(r, f.outline.width);
+  if (f.shadow.on) r = Math.max(r, Math.hypot(f.shadow.x, f.shadow.y) + f.shadow.blur);
+  return r;
+}
 
 export const PATTERN_DEFAULTS = {
   gradient: { colorA: '#e10600', colorB: '#0a2a66', alphaA: 1, alphaB: 1, axis: 0, start: 0.25, end: 0.75 },
   stripes: { colorA: '#e10600', colorB: '#ffffff', alphaB: 0, scale: 0.12, ratio: 0.5, angle: 0, projection: 1 },
   pinstripe: { colorA: '#000000', colorB: '#ffd400', alphaA: 0, scale: 0.1, ratio: 0.12, angle: 0, projection: 1 },
-  carbon: { colorA: '#0c0d0f', colorB: '#3b3f46', scale: 0.03, projection: 0, finish: 'carbon' },
+  carbon: { colorA: '#08090b', colorB: '#6a707a', scale: 0.024, projection: 0, finish: 'carbon' },
+  'carbon-plain': { colorA: '#08090b', colorB: '#6a707a', scale: 0.012, projection: 0, finish: 'carbon' },
+  'carbon-forged': { colorA: '#060708', colorB: '#7a808a', scale: 0.05, projection: 0, finish: 'carbon' },
+  'carbon-ud': { colorA: '#08090b', colorB: '#5f656e', scale: 0.024, projection: 0, finish: 'carbon' },
+  topo: { colorA: '#0a2a66', colorB: '#38e1ff', alphaA: 0, scale: 0.3, ratio: 0.12, projection: 1 },
+  camo: { colorA: '#1d2a1f', colorB: '#8a9a7a', scale: 0.4, projection: 1 },
+  waves: { colorA: '#000000', colorB: '#ffd400', alphaA: 0, scale: 0.06, ratio: 0.18, angle: 0, projection: 1 },
   checker: { colorA: '#111111', colorB: '#ffffff', scale: 0.05, projection: 2 },
   hex: { colorA: '#1b1d22', colorB: '#e10600', alphaA: 0, scale: 0.04, ratio: 0.4 },
   chevron: { colorA: '#ffffff', colorB: '#0a2a66', alphaA: 0, scale: 0.15, ratio: 0.5, projection: 1 },
@@ -51,12 +96,13 @@ export const PATTERN_DEFAULTS = {
 const BASE_PATTERN = {
   type: 'stripes', colorA: '#ffffff', colorB: '#000000', alphaA: 1, alphaB: 1, scale: 0.1, angle: 0, ratio: 0.5,
   projection: 0, axis: 0, start: 0, end: 1, softness: 0, partId: -1, fade: false, offsetX: 0, offsetY: 0,
+  shape: 'linear', cx: 0.5, cy: 0.5, cz: 0.5, radius: 0.5, stops: null,
 };
 
 const MAX_UNDO = 30;
 let layerCounter = 0;
 
-const PROP_LABELS = { visible: 'Show/hide', opacity: 'Opacity', finish: 'Finish', name: 'Rename', clip: 'Clip', locked: 'Lock' };
+const PROP_LABELS = { visible: 'Show/hide', opacity: 'Opacity', finish: 'Finish', name: 'Rename', clip: 'Clip', locked: 'Lock', blend: 'Blend mode' };
 function propsLabel(layer, props) {
   const k = Object.keys(props)[0];
   if (k === 'visible') return `${props.visible ? 'Show' : 'Hide'} ${layer.name}`;
@@ -182,11 +228,11 @@ export class PaintEngine {
         fragmentShader: S.COMMIT_FRAG,
         uniforms: { layerTex: { value: null }, maskTex: { value: null }, color: { value: new THREE.Vector3() }, opacity: { value: 1 }, erase: { value: false } },
       }),
-      decal: rawMaterial({ fragmentShader: S.DECAL_FRAG, uniforms: { ...visUniforms(), img: { value: null }, readable: { value: true }, flipX: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() }, facingLo: { value: 0.02 } } }),
+      decal: rawMaterial({ fragmentShader: S.DECAL_FRAG, uniforms: { ...visUniforms(), ...fxUniforms(), img: { value: null }, readable: { value: true }, flipX: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() }, facingLo: { value: 0.02 } } }),
       solid: rawMaterial({ fragmentShader: S.SOLID_FRAG, uniforms: { color: { value: new THREE.Vector4() } } }),
       blend: rawMaterial({
         fragmentShader: S.BLEND_FRAG,
-        uniforms: { accTex: { value: null }, layerTex: { value: null }, opacity: { value: 1 }, premul: { value: false }, mode: { value: 0 }, finish: { value: new THREE.Vector4() }, posTex: { value: null }, clipTex: { value: null }, useClip: { value: false } },
+        uniforms: { accTex: { value: null }, layerTex: { value: null }, opacity: { value: 1 }, premul: { value: false }, mode: { value: 0 }, finish: { value: new THREE.Vector4() }, posTex: { value: null }, clipTex: { value: null }, useClip: { value: false }, blend: { value: 0 } },
       }),
       final: rawMaterial({
         fragmentShader: S.FINAL_FRAG,
@@ -210,6 +256,9 @@ export class PaintEngine {
           useClip: { value: false },
           nrmTex: { value: null },
           ckBase: { value: new THREE.Vector4() },
+          blend: { value: 0 },
+          rawOut: { value: false },
+          coverAlpha: { value: false },
           ...ck,
         },
       }),
@@ -232,6 +281,8 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
           colorA: { value: new THREE.Vector3() }, colorB: { value: new THREE.Vector3() }, alphaA: { value: 1 }, alphaB: { value: 1 },
           scale: { value: 0.1 }, angle: { value: 0 }, ratio: { value: 0.5 }, gradAxis: { value: 0 }, gradStart: { value: 0 }, gradEnd: { value: 1 },
           softness: { value: 0 }, boxMin: { value: new THREE.Vector3() }, boxMax: { value: new THREE.Vector3(1, 1, 1) }, offset: { value: new THREE.Vector2() }, fade: { value: false },
+          gradShape: { value: 0 }, gradCenter: { value: new THREE.Vector3(0.5, 0.5, 0.5) }, gradRadius: { value: 0.5 }, stopCount: { value: 0 },
+          stopCol: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) }, stopT: { value: new Array(8).fill(0) },
         },
       }),
       recolor: rawMaterial({
@@ -240,7 +291,7 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
       }),
       sheet: rawMaterial({
         vertexShader: S.SHEET_VERT, fragmentShader: S.SHEET_FRAG, side: THREE.DoubleSide,
-        uniforms: { img: { value: null }, sheetId: { value: 0 }, vb: { value: new THREE.Vector4(0, 0, 1, 1) }, mirror: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() } },
+        uniforms: { ...fxUniforms(), img: { value: null }, sheetId: { value: 0 }, vb: { value: new THREE.Vector4(0, 0, 1, 1) }, mirror: { value: false }, recolorMode: { value: 0 }, colA: { value: new THREE.Vector3() }, colB: { value: new THREE.Vector3() } },
       }),
       sheetView: rawMaterial({ vertexShader: S.SHEETVIEW_VERT, fragmentShader: S.SHEETVIEW_FRAG, side: THREE.DoubleSide, uniforms: { src: { value: null }, sheetId: { value: 0 }, vb: { value: new THREE.Vector4(0, 0, 1, 1) }, mode: { value: 0 } } }),
       stripe: rawMaterial({
@@ -697,7 +748,7 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
 
   newLayer(props) {
     const id = `L${Date.now().toString(36)}${(layerCounter++).toString(36)}`;
-    const layer = { name: 'Layer', type: 'paint', visible: true, opacity: 1, finish: 'gloss', locked: false, clip: false, ...props };
+    const layer = { name: 'Layer', type: 'paint', visible: true, opacity: 1, finish: 'gloss', blend: 'normal', locked: false, clip: false, ...props };
     layer.id = props && props.id ? props.id : id;
     // layer.rt: the layer's texture-atlas raster. Decal/pattern/stripe rasters are drawn on first use (see raster()).
     Object.defineProperty(layer, '_rt', { value: null, writable: true, enumerable: false, configurable: true });
@@ -832,8 +883,9 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
       type: layer.type,
       opacity: layer.opacity,
       finish: layer.finish,
+      blend: layer.blend || 'normal',
       visible: layer.visible,
-      decal: layer.decal ? { ...layer.decal, center: layer.decal.center.clone(), dir: layer.decal.dir.clone(), up: layer.decal.up.clone() } : undefined,
+      decal: layer.decal ? cloneDecal(layer.decal) : undefined,
       image: layer.image,
       imageTex: layer.imageTex,
       text: layer.text ? { ...layer.text } : undefined,
@@ -925,6 +977,17 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
   /** The layer the below/above caches are split around (normally the active layer). */
   get splitLayer() {
     return this.splitId ? this.layers.find((l) => l.id === this.splitId) || null : null;
+  }
+
+  /**
+   * Layers above the split layer: `prefix` goes into the premultiplied above cache; from the first visible layer with
+   * a blend mode on (`post`), layers need the finished colour underneath, so they are blended live in runFinal.
+   */
+  aboveSplit() {
+    const i = this.layers.indexOf(this.splitLayer);
+    const rest = i < 0 ? this.layers : this.layers.slice(i + 1);
+    const k = rest.findIndex((L) => blendIndex(L) !== 0 && this.layerShown(L));
+    return k < 0 ? { prefix: rest, post: [] } : { prefix: rest.slice(0, k), post: rest.slice(k) };
   }
 
   /**
@@ -1342,6 +1405,14 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
    * decal's projection box, or its mirror image when it is mirrored. null = unknown or too big.
    */
   decalRects(decals) {
+    const hit = this.decalHit(decals);
+    if (hit === null) return null;
+    if (hit === false) return [];
+    return this.tileRects(hit);
+  }
+
+  /** Sphere test (x, y, z, r) => bool for the projection boxes of these decals; null = unknown, false = none. */
+  decalHit(decals) {
     const boxes = [];
     const ax = this.mirrorAxis;
     for (const d of decals) {
@@ -1349,7 +1420,8 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
       const cam = this.decalCamera(d);
       const e = cam.matrixWorld.elements;
       const axes = [[e[0], e[1], e[2]], [e[4], e[5], e[6]], [e[8], e[9], e[10]]];
-      const half = [Math.abs(cam.right - cam.left) / 2, Math.abs(cam.top - cam.bottom) / 2, d.depth / 2];
+      const reach = fxReachMM(d) / 1000; // outline / shadow reach past the artwork
+      const half = [Math.abs(cam.right - cam.left) / 2 + reach, Math.abs(cam.top - cam.bottom) / 2 + reach, d.depth / 2];
       const c = [d.center.x, d.center.y, d.center.z];
       boxes.push({ c, axes, half });
       if (d.mirror) {
@@ -1357,8 +1429,8 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
         boxes.push({ c: f(c), axes: axes.map(f), half });
       }
     }
-    if (!boxes.length) return [];
-    return this.tileRects((x, y, z, r) => {
+    if (!boxes.length) return false;
+    return (x, y, z, r) => {
       for (const { c, axes, half } of boxes) {
         const dx = x - c[0], dy = y - c[1], dz = z - c[2];
         let q = 0;
@@ -1371,7 +1443,44 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
         if (q <= rr * rr) return true;
       }
       return false;
-    });
+    };
+  }
+
+  /** Region tiles (computeRegions grid) a projected decal can paint: { n, on: Uint8Array } or null (unknown). */
+  decalTiles(decal) {
+    if (!this.regions && this.regionMeshes) this.computeRegions(this.regionMeshes);
+    const R = this.regions;
+    const hit = this.decalHit([decal]);
+    if (!R || hit === null) return null;
+    const on = new Uint8Array(R.n * R.n);
+    if (hit === false) return { n: R.n, on };
+    const D = R.data;
+    for (let i = 0; i < D.length; i += 9) if (hit(D[i + 1], D[i + 2], D[i + 3], D[i + 4])) on[D[i]] = 1;
+    return { n: R.n, on };
+  }
+
+  /** Mip level of an artwork image for the current target density (img px per metre / target texels per metre). */
+  artLod(imgPxPerMetre, targetPerMetre) {
+    if (!(imgPxPerMetre > 0) || !(targetPerMetre > 0)) return 0;
+    return Math.max(0, Math.log2(imgPxPerMetre / targetPerMetre) - 0.25);
+  }
+
+  /** Target texels per metre on the car (the atlas, or the hi-res tile being rendered). */
+  get targetDensity() {
+    return this.densityOverride || this.texelsPerMetre || (377 * this.size) / 2048;
+  }
+
+  /** Outline / shadow uniforms. uvPerMM: image uv per mm along x and y. */
+  setArtFx(u, d, uvPerMMx, uvPerMMy) {
+    const f = decalFx(d);
+    u.olOn.value = !!f.outline.on && f.outline.width > 0;
+    u.olR.value.set(f.outline.width * uvPerMMx, f.outline.width * uvPerMMy);
+    u.olColor.value.copy(hexToRgb(f.outline.color));
+    u.shOn.value = !!f.shadow.on && f.shadow.opacity > 0;
+    u.shOff.value.set(f.shadow.x * uvPerMMx, -f.shadow.y * uvPerMMy);
+    u.shBlur.value.set(f.shadow.blur * uvPerMMx, f.shadow.blur * uvPerMMy);
+    const sc = hexToRgb(f.shadow.color);
+    u.shColor.value.set(sc.x, sc.y, sc.z, f.shadow.opacity);
   }
 
   /** The wrap sheet a sheet decal sits on (looked up by name, so it survives a re-layout). */
@@ -1394,7 +1503,11 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     const m = this.mats.sheet;
     const u = m.uniforms;
     const vb = d.sheet.vb || [0, 0, sh.w, sh.h];
-    u.img.value = layer.imageTex;
+    const img = (this.hiImages && this.hiImages.get(layer)) || layer.imageTex;
+    u.img.value = img;
+    const density = this.densityOverride || (sh.texelsPerMM ? sh.texelsPerMM * 1000 : this.targetDensity);
+    u.imgLod.value = img && img.image ? this.artLod((img.image.width / Math.max(vb[2], 1e-3)) * 1000, density) : 0;
+    this.setArtFx(u, d, 1 / Math.max(vb[2], 1e-3), 1 / Math.max(vb[3], 1e-3));
     u.sheetId.value = sh.id + 1;
     u.vb.value.set(vb[0], vb[1], vb[2], vb[3]);
     u.mirror.value = !!d.mirror;
@@ -1406,9 +1519,12 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
       u.colA.value.copy(hexToRgb(scheme[slotA] || '#ffffff'));
       u.colB.value.copy(hexToRgb(scheme[rc.slotB ?? 1] || '#ffffff'));
     } else u.recolorMode.value = 0;
-    this.bakeScene.overrideMaterial = m;
-    this.gpu.renderScene(this.bakeScene, this.gpu.camera, layer.rt, 0x000000, 0);
-    this.bakeScene.overrideMaterial = null;
+    if (this.sheetPass) this.sheetPass(m, layer);
+    else {
+      this.bakeScene.overrideMaterial = m;
+      this.gpu.renderScene(this.bakeScene, this.gpu.camera, layer.rt, 0x000000, 0);
+      this.bakeScene.overrideMaterial = null;
+    }
     this.markChanged(layer);
   }
 
@@ -1490,7 +1606,14 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     this.setVisUniforms(m, cam, this.projDepth.texture, layer.decal.mirror, { own: typeof layer.decal.own === 'number' ? layer.decal.own : !!layer.decal.own, parts: layer.decal.parts || null });
     m.uniforms.depthTol.value = this.sceneSize * 0.004;
     m.uniforms.facingLo.value = layer.decal.minFacing ?? 0.02;
-    m.uniforms.img.value = layer.imageTex;
+    const d = layer.decal;
+    const img = (this.hiImages && this.hiImages.get(layer)) || layer.imageTex;
+    m.uniforms.img.value = img;
+    const W = Math.max(d.width, 1e-4), H = Math.max(d.width * d.aspect, 1e-4);
+    m.uniforms.imgLod.value = img && img.image ? this.artLod(img.image.width / W, this.targetDensity) : 0;
+    this.setArtFx(m.uniforms, d, 0.001 / W, 0.001 / H);
+    const reach = fxReachMM(d) / 1000;
+    m.uniforms.ndcPad.value.set((reach * 2) / W, (reach * 2) / H);
     m.uniforms.readable.value = layer.decal.readable !== false;
     m.uniforms.flipX.value = !!layer.decal.flipX;
     const rc = layer.decal.recolor;
@@ -1723,6 +1846,16 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     u.offset.value.set(P.offsetX || 0, P.offsetY || 0);
     u.boxMin.value.copy(this.carBox.min);
     u.boxMax.value.copy(this.carBox.max);
+    u.gradShape.value = P.shape === 'radial' ? 1 : 0;
+    u.gradCenter.value.set(P.cx ?? 0.5, P.cy ?? 0.5, P.cz ?? 0.5);
+    u.gradRadius.value = P.radius ?? 0.5;
+    const stops = Array.isArray(P.stops) ? P.stops.filter((x) => x && x.color).slice(0, 8).sort((a, b) => (a.t ?? 0) - (b.t ?? 0)) : [];
+    u.stopCount.value = stops.length >= 2 ? stops.length : 0;
+    stops.forEach((st, i) => {
+      const c = hexToRgb(st.color);
+      u.stopCol.value[i].set(c.x, c.y, c.z, st.alpha ?? 1);
+      u.stopT.value[i] = Math.min(1, Math.max(0, st.t ?? i / (stops.length - 1)));
+    });
     this.gpu.run(this.mats.pattern, layer.rt, { clear: true });
     this.markChanged(layer);
   }
@@ -2067,7 +2200,7 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     try {
       this.splitId = this.activeId;
       this.chain(this.layers.slice(i, j), [this.belowC, this.belowO, this.belowF], false, null);
-      this.chain(this.layers.slice(j + 1), [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0]);
+      this.chain(this.aboveSplit().prefix, [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0]);
     } finally {
       this.scanStart = null;
     }
@@ -2141,7 +2274,7 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
         const v = mode === 0 ? hexToRgb(this.base.color) : this.finishVec(this.base.finish, mode);
         return [v.x, v.y, v.z, 1];
       }, rects);
-    } else this.chain(i < 0 ? this.layers : this.layers.slice(i + 1), [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0], rects);
+    } else this.chain(this.aboveSplit().prefix, [this.aboveC, this.aboveO, this.aboveF], true, () => [0, 0, 0, 0], rects);
   }
   layerShown(L) {
     if (!L.visible || L.opacity <= 0) return false;
@@ -2160,6 +2293,7 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     b.uniforms.finish.value.copy(this.finishVec(L.finish, mode));
     b.uniforms.useClip.value = !!base;
     b.uniforms.clipTex.value = base ? base.rt.texture : this.dummyTex;
+    b.uniforms.blend.value = premul ? 0 : blendIndex(L);
     this.gpu.run(b, out, { rects });
   }
 
@@ -2186,6 +2320,11 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
     }
     u.toLinear.value = toLinear;
     u.nrmTex.value = this.nrmRT.texture;
+    u.blend.value = L ? blendIndex(L) : 0;
+    u.rawOut.value = false;
+    u.coverAlpha.value = false;
+    const post = this.aboveSplit().post.filter((P) => this.layerShown(P));
+    if (post.length) rects = null; // gutter texels may copy from anywhere: redo it all
     const targets = [colorTarget, ormTarget, fxTarget];
     for (const mode of [0, 1, 2]) {
       if (!targets[mode]) continue;
@@ -2197,7 +2336,29 @@ void main() { outColor = texelFetch(src, ivec2(floor(vUv * map.zw)) + ivec2(map.
       u.belowTex.value = [this.belowC, this.belowO, this.belowF][mode].texture;
       u.aboveTex.value = [this.aboveC, this.aboveO, this.aboveF][mode].texture;
       u.finish.value.copy(this.finishVec(L ? L.finish : 'gloss', mode));
-      this.gpu.run(f, targets[mode], { rects });
+      if (!post.length) {
+        this.gpu.run(f, targets[mode], { rects });
+        continue;
+      }
+      // Blend-mode layers above the active one: composite what is below them, blend them on, then finish.
+      u.rawOut.value = true;
+      this.gpu.run(f, this.chainA);
+      let acc = this.chainA, other = this.chainB;
+      for (const P of post) {
+        this.blendStep(this.mats.blend, acc, other, P, false, mode);
+        [acc, other] = [other, acc];
+      }
+      const keep = { hasLayer: u.hasLayer.value, hasStroke: u.hasStroke.value, blend: u.blend.value };
+      u.rawOut.value = false;
+      u.hasLayer.value = false;
+      u.hasStroke.value = false;
+      u.blend.value = 0;
+      u.belowTex.value = acc.texture;
+      u.aboveTex.value = this.dummyTex;
+      this.gpu.run(f, targets[mode]);
+      Object.assign(u.hasLayer, { value: keep.hasLayer });
+      u.hasStroke.value = keep.hasStroke;
+      u.blend.value = keep.blend;
     }
   }
 
@@ -2417,6 +2578,15 @@ function visUniforms() {
     usePartSet: { value: false },
     partBits: { value: [0, 0, 0, 0, 0, 0, 0, 0] },
     partDirs: { value: new Array(52).fill(0) },
+    ndcPad: { value: new THREE.Vector2() },
+  };
+}
+
+function fxUniforms() {
+  return {
+    imgLod: { value: 0 },
+    olOn: { value: false }, olR: { value: new THREE.Vector2() }, olColor: { value: new THREE.Vector3(1, 1, 1) },
+    shOn: { value: false }, shOff: { value: new THREE.Vector2() }, shBlur: { value: new THREE.Vector2() }, shColor: { value: new THREE.Vector4(0, 0, 0, 0.6) },
   };
 }
 
@@ -2431,5 +2601,6 @@ function contrast(a, b) {
 }
 
 function cloneDecal(d) {
-  return { ...d, center: d.center.clone(), dir: d.dir.clone(), up: d.up.clone(), sheet: d.sheet ? { ...d.sheet, vb: [...d.sheet.vb] } : d.sheet };
+  const fx = d.fx ? { outline: d.fx.outline ? { ...d.fx.outline } : undefined, shadow: d.fx.shadow ? { ...d.fx.shadow } : undefined } : d.fx;
+  return { ...d, center: d.center.clone(), dir: d.dir.clone(), up: d.up.clone(), sheet: d.sheet ? { ...d.sheet, vb: [...d.sheet.vb] } : d.sheet, fx };
 }

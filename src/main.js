@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { firstHit } from './model/pick.js';
 import { Viewport, VIEWS_2D } from './viewport.js';
-import { PaintEngine, FINISHES, PATTERNS } from './paint/engine.js';
+import { PaintEngine, FINISHES, PATTERNS, BLEND_MODES, decalFx } from './paint/engine.js';
 import { rgbToHex } from './paint/gpu.js';
 import { importModel, warmCadReader } from './model/importers.js';
 import { normalizeParts, partsBox, applyMatrix } from './model/orient.js';
@@ -300,7 +300,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.5.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.6.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -579,6 +579,7 @@ class App {
 
   applyModelToScene() {
     this.engine.sheets = this.sheets;
+    this.engine.texelsPerMetre = this.stats ? this.stats.texelsPerMetre : 0;
     this.viewport.setCar(this.parts);
     this.engine.setModel(this.viewport.paintMeshes, this.viewport.allMeshes, this.viewport.sceneSize, this.viewport.carBox);
     this.setupCockpit(this.cockpit);
@@ -966,7 +967,7 @@ class App {
         if (cm.plan) c.plan = cm.plan;
         for (const m of cm.layers) {
           const L = E.newLayer({
-            id: m.id, name: m.name, type: m.type, kind: m.kind || undefined, visible: m.visible, opacity: m.opacity, finish: m.finish,
+            id: m.id, name: m.name, type: m.type, kind: m.kind || undefined, visible: m.visible, opacity: m.opacity, finish: m.finish, blend: m.blend || 'normal',
             locked: m.locked, clip: !!m.clip, text: m.text || undefined, pattern: m.pattern || undefined, stripe: m.stripe || undefined, fromPlan: !!m.fromPlan,
           });
           if (m.image && images.has(m.id)) {
@@ -1019,10 +1020,77 @@ class App {
     return (this.sourceName || 'livery').replace(/\.[^.]+$/, '').replace(/[^\w.-]+/g, '_');
   }
 
+  /** Texture size for Blender / GLB / texture-map exports (0 = the editing atlas). */
+  exportSize() {
+    const v = Number(($('#exportRes') || {}).value || 0);
+    const max = this.viewport.renderer.capabilities.maxTextureSize || 4096;
+    return v > this.engine.size ? Math.min(v, max) : 0;
+  }
+
+  /** Finished maps for an export: redrawn at the export size when it is bigger than the editing atlas. */
+  async exportMaps() {
+    const N = this.exportSize();
+    if (!N) return this.engine.readMaps();
+    const { HiResRenderer } = await import('./paint/hires.js');
+    const hr = new HiResRenderer(this.engine);
+    try {
+      return await hr.renderAtlas(N, { onProgress: (f) => this.busy(`Drawing ${N} px textures…`, f) });
+    } finally {
+      hr.dispose();
+    }
+  }
+
+  /**
+   * Run fn with the car showing 8192 px textures (logos, text, patterns redrawn) when "High-res textures" is ticked,
+   * then go back to the live editing textures.
+   */
+  async withHiResLivery(fn) {
+    const on = $('#renderHiRes') && $('#renderHiRes').checked;
+    const max = this.viewport.renderer.capabilities.maxTextureSize || 4096;
+    const N = Math.min(8192, max);
+    if (!on || N <= this.engine.size) return fn();
+    const { HiResRenderer } = await import('./paint/hires.js');
+    const hr = new HiResRenderer(this.engine);
+    let maps;
+    try {
+      maps = await hr.renderAtlas(N, { onProgress: (f) => this.busy('Drawing high-res textures…', f) });
+    } finally {
+      hr.dispose();
+    }
+    const mk = (canvas, srgb) => {
+      const t = new THREE.CanvasTexture(canvas);
+      t.flipY = false;
+      t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.anisotropy = 16;
+      t.generateMipmaps = true;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      return t;
+    };
+    const color = mk(maps.color, true), orm = mk(maps.orm, false), fx = mk(maps.fx, false);
+    const m = this.viewport.material;
+    Object.assign(m, { map: color, roughnessMap: orm, metalnessMap: orm, clearcoatMap: orm, iridescenceMap: fx, iridescenceThicknessMap: fx });
+    m.needsUpdate = true;
+    this.viewport.flatMaterial.map = color;
+    this.viewport.flatMaterial.needsUpdate = true;
+    try {
+      this.busy('Rendering…');
+      return await fn();
+    } finally {
+      this.viewport.bindLivery(this.engine);
+      [color, orm, fx].forEach((t) => t.dispose());
+    }
+  }
+
+  /** A high-resolution renderer for print templates (dispose after use). */
+  async printRenderer() {
+    const { HiResRenderer } = await import('./paint/hires.js');
+    return new HiResRenderer(this.engine);
+  }
+
   async exportGlb() {
     if (!this.requireModel()) return;
     await this.withBusy('Baking textures and writing GLB…', async () => {
-      const data = await exportGlb(this.parts, this.engine);
+      const data = await exportGlb(this.parts, this.engine, { maps: await this.exportMaps() });
       const p = await files.saveFile({ kind: 'glb', defaultName: `${this.baseName()}_livery.glb`, data });
       if (p) this.status(`Exported ${p === 'download' ? 'GLB' : p}. In Blender: File → Import → glTF 2.0.`);
     });
@@ -1066,11 +1134,17 @@ class App {
           const [x, y, w, h] = L.decal.sheet.vb;
           return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
         });
-      const data = await (await loadWrapExport()).wrapTemplates({
-        engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed,
-        project: `${this.baseName()} · ${this.engine.concept.name}`, vectorFor,
-        onProgress: (f, name) => this.busy(`Rendering ${name}…`, f),
-      });
+      const hires = await this.printRenderer();
+      let data;
+      try {
+        data = await (await loadWrapExport()).wrapTemplates({
+          engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed,
+          project: `${this.baseName()} · ${this.engine.concept.name}`, vectorFor, hires,
+          onProgress: (f, name) => this.busy(`Rendering ${name}…`, f),
+        });
+      } finally {
+        hires.dispose();
+      }
       const p = await files.saveFile({ kind: 'zip', defaultName: `${this.baseName()}_wrap_templates.zip`, data });
       if (p) this.status(`Saved ${list.length} wrap templates (PDF + SVG + PNG)${p === 'download' ? '' : ' to ' + p}.`);
     });
@@ -1118,7 +1192,13 @@ class App {
           const [x, y, w, h] = L.decal.sheet.vb;
           return new TextDecoder().decode(L.image.bytes).replace(/^<\?xml[^>]*>\s*/, '').replace(/<svg\b([^>]*)>/, (m, a) => `<svg${a.replace(/\s(x|y|width|height)=["'][^"']*["']/g, '')} x="${x}" y="${y}" width="${w}" height="${h}">`);
         });
-      const tpl = await (await loadWrapExport()).wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
+      const hires = await this.printRenderer();
+      let tpl;
+      try {
+        tpl = await (await loadWrapExport()).wrapTemplates({ engine: this.engine, parts: this.parts, sheets: list, all: this.sheets, ppm, bleed, project, vectorFor, hires, onProgress: (f, name) => this.busy(`Templates: ${name}…`, f * 0.6) });
+      } finally {
+        hires.dispose();
+      }
       const zip = await JSZip.loadAsync(tpl);
       const proof = await this.proofSheetBytes((f, name) => this.busy(`Proof sheet: ${name}…`, 0.6 + f * 0.35));
       if (proof) zip.file('sponsor-proof.pdf', proof.pdf);
@@ -1176,7 +1256,7 @@ class App {
   async exportTextures() {
     if (!this.requireModel()) return;
     await this.withBusy('Exporting texture maps…', async () => {
-      const list = await exportTextures(this.engine);
+      const list = await exportTextures(this.engine, await this.exportMaps());
       const dir = await files.saveMany(list, 'Choose a folder for the texture maps');
       if (dir) this.status('Texture maps saved.');
     });
@@ -1190,7 +1270,7 @@ class App {
   async blender(open) {
     if (!this.requireModel()) return;
     await this.withBusy(open ? 'Preparing Blender scene…' : 'Exporting Blender scene…', async () => {
-      const glb = await exportGlb(this.parts, this.engine);
+      const glb = await exportGlb(this.parts, this.engine, { maps: await this.exportMaps() });
       const { blenderScript, BLENDER_README } = await loadBlender();
       const enc = new TextEncoder();
       const script = blenderScript({ lighting: this.viewport.lighting === 'photo' ? 'track' : this.viewport.lighting, carName: `${this.baseName()} – ${this.engine.concept.name}` });
@@ -1226,7 +1306,7 @@ class App {
     const out = [];
     const thumbs = $('#renderThumbs');
     thumbs.innerHTML = '';
-    await this.withBusy('Rendering previews…', async () => {
+    await this.withBusy('Rendering previews…', () => this.withHiResLivery(async () => {
       for (const p of presets) {
         const blob = await this.viewport.renderPreview(p, w, h, { transparent });
         out.push({ name: `${this.baseName()}_${p}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
@@ -1234,7 +1314,7 @@ class App {
         img.src = URL.createObjectURL(blob);
         thumbs.appendChild(img);
       }
-    });
+    }));
     this.selectTab('render');
     if (out.length) {
       const dir = await files.saveMany(out, 'Choose a folder for the preview renders');
@@ -3320,6 +3400,40 @@ class App {
     row('Finish', select(Object.entries(FINISHES).map(([k, f]) => [k, f.label]), L.finish, (v) => this.engine.setLayerProps(L, { finish: v })));
     row('Clip', check(L.clip, (v) => this.engine.setLayerProps(L, { clip: v }), ' Clip to layer below'));
     row('Lock', check(L.locked, (v) => this.engine.setLayerProps(L, { locked: v }), ' Locked'));
+    const blendSel = row('Blend', select(BLEND_MODES.map((b) => [b.id, b.label]), L.blend || 'normal', (v) => this.engine.setLayerProps(L, { blend: v })));
+    blendSel.title = 'How this layer mixes with the colours below it (Multiply for shading and shadows, Screen or Add for highlights and glows, Overlay for texture). Blend modes change colour only; the finish underneath stays.';
+
+    // Outline and drop shadow around decal / sheet artwork (sizes in mm on the car).
+    const fxRows = () => {
+      const f = decalFx(L.decal);
+      const fk = `fx-${L.id}-${stamp}`;
+      const setFx = (which, props, live) => {
+        const cur = decalFx(L.decal);
+        this.engine.updateDecal(L, { fx: { ...cur, [which]: { ...cur[which], ...props } } }, { mergeKey: live ? fk + which + Object.keys(props)[0] : null });
+        if (!live) this.renderLayerProps();
+      };
+      row('Outline', check(f.outline.on, (v) => setFx('outline', { on: v }), ' Keyline around the artwork'));
+      if (f.outline.on) {
+        const ol = document.createElement('div');
+        ol.className = 'pair';
+        ol.append(color(f.outline.color, (v, live) => setFx('outline', { color: v }, live)), range(0.5, 40, 0.5, f.outline.width, (v) => setFx('outline', { width: v }, true)));
+        ol.title = 'Colour and width (mm)';
+        row('  colour, mm', ol);
+      }
+      row('Shadow', check(f.shadow.on, (v) => setFx('shadow', { on: v }), ' Drop shadow'));
+      if (f.shadow.on) {
+        const sc = document.createElement('div');
+        sc.className = 'pair';
+        sc.append(color(f.shadow.color, (v, live) => setFx('shadow', { color: v }, live)), range(0, 1, 0.01, f.shadow.opacity, (v) => setFx('shadow', { opacity: v }, true)));
+        row('  colour, opacity', sc);
+        const off = document.createElement('div');
+        off.className = 'pair';
+        off.append(range(-40, 40, 0.5, f.shadow.x, (v) => setFx('shadow', { x: v }, true)), range(-40, 40, 0.5, f.shadow.y, (v) => setFx('shadow', { y: v }, true)));
+        off.title = 'Offset right and down (mm)';
+        row('  offset mm', off);
+        row('  softness mm', range(0, 30, 0.5, f.shadow.blur, (v) => setFx('shadow', { blur: v }, true)));
+      }
+    };
 
     // Vector artwork stays editable: its colours, and the shapes themselves in the sheet editor.
     const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? svgInfo(L.image.bytes).text : null;
@@ -3370,6 +3484,7 @@ class App {
       const twin = sh && this.sheets[sh.mirror];
       full.append(check(d.mirror, (v) => this.engine.updateDecal(L, { mirror: v }), twin && twin !== sh ? ` Mirror onto ${twin.name}` : ' Mirror to other side'));
       box.append(full);
+      fxRows();
       const btns = document.createElement('div');
       btns.className = 'full';
       if (sh) btns.append(button('Edit on the sheet…', () => (this.wrapMode ? this.sheetEditor.openSheet(sh, L) : (this.engine.selectLayer(L.id), this.enterWrap()))));
@@ -3420,6 +3535,7 @@ class App {
           if (rc.mode === 'two') row('Light parts', select(slots, rc.slotB ?? 1, (v) => setRc({ slotB: Number(v) })));
         }
       }
+      fxRows();
       const btns = document.createElement('div');
       btns.className = 'full';
       if (L.kind === 'text') btns.append(button('Edit text…', () => this.editText(L)));
@@ -3465,16 +3581,56 @@ class App {
       const pairA = document.createElement('div');
       pairA.className = 'pair';
       pairA.append(cA, aA);
-      if (!['halftone', 'pixels', 'speed'].includes(P.type)) row('Colour A', pairA);
+      const multi = P.type === 'gradient' && Array.isArray(P.stops) && P.stops.length >= 2;
+      if (!['halftone', 'pixels', 'speed'].includes(P.type) && !multi) row('Colour A', pairA);
       const cB = color(P.colorB, (v, live) => up({ colorB: v }, live));
       const aB = range(0, 1, 0.01, P.alphaB, (v) => up({ alphaB: v }, true));
       const pairB = document.createElement('div');
       pairB.className = 'pair';
       pairB.append(cB, aB);
-      row(P.type === 'gradient' ? 'Colour B' : 'Colour B', pairB);
+      if (multi) {
+        // Multi-colour gradient: one row per colour stop (colour, position), sorted by position.
+        const stops = P.stops.map((x) => ({ alpha: 1, ...x }));
+        const setStops = (next, live) => {
+          up({ stops: next.map((x) => ({ ...x })) }, live);
+          if (!live) this.renderLayerProps();
+        };
+        stops.forEach((st, i) => {
+          const pr = document.createElement('div');
+          pr.className = 'pair';
+          pr.append(
+            color(st.color, (v, live) => setStops(stops.map((x, j) => (j === i ? { ...x, color: v } : x)), live)),
+            range(0, 1, 0.01, st.t ?? i / (stops.length - 1), (v) => setStops(stops.map((x, j) => (j === i ? { ...x, t: v } : x)), true))
+          );
+          const del = button('×', () => setStops(stops.filter((_, j) => j !== i)));
+          del.title = 'Remove this colour';
+          if (stops.length > 2) pr.append(del);
+          row(`Colour ${i + 1}`, pr);
+        });
+        if (stops.length < 8) {
+          const add = document.createElement('div');
+          add.className = 'full';
+          add.append(button('+ Colour stop', () => {
+            const sorted = stops.slice().sort((a, b) => a.t - b.t);
+            let gi = 0;
+            for (let i = 1; i < sorted.length; i++) if (sorted[i].t - sorted[i - 1].t > sorted[gi + 1].t - sorted[gi].t) gi = i - 1;
+            setStops([...stops, { t: (sorted[gi].t + sorted[gi + 1].t) / 2, color: sorted[gi].color, alpha: 1 }]);
+          }));
+          box.append(add);
+        }
+      } else row('Colour B', pairB);
+      if (P.type === 'gradient' && !multi) {
+        const add = document.createElement('div');
+        add.className = 'full';
+        add.append(button('+ More colours', () => {
+          up({ stops: [{ t: 0, color: P.colorA, alpha: P.alphaA }, { t: 0.5, color: '#ffffff', alpha: 1 }, { t: 1, color: P.colorB, alpha: P.alphaB }] });
+          this.renderLayerProps();
+        }));
+        box.append(add);
+      }
       if (P.type !== 'gradient') {
         row('Size (cm)', range(0.5, 60, 0.5, P.scale * 100, (v) => up({ scale: v / 100 }, true)));
-        if (['stripes', 'pinstripe', 'hex', 'chevron', 'halftone', 'speed'].includes(P.type)) row('Width', range(0.02, 0.98, 0.01, P.ratio, (v) => up({ ratio: v }, true)));
+        if (['stripes', 'pinstripe', 'hex', 'chevron', 'halftone', 'speed', 'topo', 'waves'].includes(P.type)) row('Width', range(0.02, 0.98, 0.01, P.ratio, (v) => up({ ratio: v }, true)));
         row('Angle', range(-90, 90, 1, P.angle, (v) => up({ angle: v }, true)));
         row('Projection', select([[0, 'Auto (by surface)'], [1, 'Side'], [2, 'Top'], [3, 'Front']], P.projection, (v) => up({ projection: Number(v) })));
         row('Offset', range(-1, 1, 0.005, P.offsetX || 0, (v) => up({ offsetX: v }, true)));
@@ -3482,6 +3638,16 @@ class App {
       const usesGrad = ['gradient', 'halftone', 'pixels', 'speed'].includes(P.type) || P.fade;
       if (!['gradient', 'halftone', 'pixels', 'speed'].includes(P.type)) row('Fade', check(P.fade, (v) => up({ fade: v }), ' Fade along axis'));
       if (usesGrad) {
+        row('Shape', select([['linear', 'Linear'], ['radial', 'Radial (from a point)']], P.shape || 'linear', (v) => (up({ shape: v }), this.renderLayerProps())));
+      }
+      if (usesGrad && P.shape === 'radial') {
+        row('Centre: length', range(0, 1, 0.01, P.cx ?? 0.5, (v) => up({ cx: v }, true)));
+        row('Centre: height', range(0, 1, 0.01, P.cy ?? 0.5, (v) => up({ cy: v }, true)));
+        row('Centre: width', range(0, 1, 0.01, P.cz ?? 0.5, (v) => up({ cz: v }, true)));
+        row('Radius', range(0.02, 1.5, 0.01, P.radius ?? 0.5, (v) => up({ radius: v }, true)));
+        row('Start', range(0, 1, 0.01, P.start, (v) => up({ start: v }, true)));
+        row('End', range(0, 1, 0.01, P.end, (v) => up({ end: v }, true)));
+      } else if (usesGrad) {
         row('Axis', select([[0, 'Length (0 tail → 1 nose)'], [1, 'Height'], [2, 'Width']], P.axis, (v) => up({ axis: Number(v) })));
         row('Start', range(0, 1, 0.01, P.start, (v) => up({ start: v }, true)));
         row('End', range(0, 1, 0.01, P.end, (v) => up({ end: v }, true)));
@@ -3934,6 +4100,7 @@ function saveJson(key, v) {
 
 try {
   window.__liveryApp = new App(); // handle for automated tests
+  window.__THREE = THREE;
 } catch (err) {
   console.error(err);
   document.body.innerHTML = `<div style="padding:40px;color:#fff;font-family:sans-serif"><h2>Livery Studio could not start</h2><p>${escapeHtml(err.message || err)}</p><p>A GPU with WebGL 2 support is required.</p></div>`;

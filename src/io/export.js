@@ -18,7 +18,7 @@ function opaque(pixels) {
 }
 
 function tex(pixels, size, name, srgb) {
-  const t = new THREE.CanvasTexture(pixelsCanvas(opaque(pixels), size));
+  const t = new THREE.CanvasTexture(pixels instanceof HTMLCanvasElement ? pixels : pixelsCanvas(opaque(pixels), size));
   t.flipY = false;
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   t.name = name;
@@ -29,9 +29,10 @@ function tex(pixels, size, name, srgb) {
  * Build a GLB of the car with the livery baked in.
  * parts: [{name, geometry, paintable, visible}]
  */
-export async function exportGlb(parts, engine, { includeHidden = false, textures = true } = {}) {
+export async function exportGlb(parts, engine, { includeHidden = false, textures = true, maps = null } = {}) {
   // textures: false = geometry only (live link: the maps travel separately as PNGs).
-  const { color, orm, fx, hasIrid, size } = textures ? engine.readMaps() : {};
+  // maps: precomputed maps (pixel arrays or canvases, e.g. from the high-resolution renderer).
+  const { color, orm, fx, hasIrid, size } = textures ? maps || engine.readMaps() : {};
   const colorTex = textures ? tex(color, size, 'livery_basecolor', true) : null;
   const ormTex = textures ? tex(orm, size, 'livery_coat_rough_metal', false) : null;
   const fxTex = hasIrid ? tex(fx, size, 'livery_iridescence', false) : null;
@@ -82,8 +83,12 @@ export async function exportGlb(parts, engine, { includeHidden = false, textures
 }
 
 /** Texture maps as PNG files, oriented for glTF / Blender (top row = v 0). */
-export async function exportTextures(engine) {
-  const { color, orm, fx, size } = engine.readMaps();
+export async function exportTextures(engine, maps = null) {
+  let { color, orm, fx, size } = maps || engine.readMaps();
+  const px = (c) => (c instanceof HTMLCanvasElement ? new Uint8Array(c.getContext('2d').getImageData(0, 0, size, size).data.buffer) : c);
+  color = px(color);
+  orm = px(orm);
+  fx = px(fx);
   // Split the packed map into the separate greyscale maps most tools expect.
   const chan = (src, c) => {
     const out = new Uint8Array(src.length);

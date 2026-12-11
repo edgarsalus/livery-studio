@@ -45,7 +45,7 @@ export async function textureFromBytes(bytes, mime, svgSize = 2048) {
 }
 
 /** Decoded image (flipped: row 0 = bottom), SVGs rasterised at svgSize on the long side. */
-export async function decodeBitmap(bytes, mime, svgSize = 2048) {
+export async function decodeBitmap(bytes, mime, svgSize = 2048, maxSide = MAX_DECAL) {
   if (mime === 'image/svg+xml') bytes = sizedSvg(bytes);
   const img = await loadImageElement(bytes, mime);
   let w = img.naturalWidth || 1024;
@@ -55,8 +55,8 @@ export async function decodeBitmap(bytes, mime, svgSize = 2048) {
     w = Math.round(w * k);
     h = Math.round(h * k);
   }
-  if (Math.max(w, h) > MAX_DECAL) {
-    const k = MAX_DECAL / Math.max(w, h);
+  if (Math.max(w, h) > maxSide) {
+    const k = maxSide / Math.max(w, h);
     w = Math.round(w * k);
     h = Math.round(h * k);
   }
@@ -86,16 +86,16 @@ export function bitmapTexture(bmp) {
 }
 
 /** Render a text decal to a canvas. Returns {canvas}. */
-export function renderTextCanvas(t) {
+export function renderTextCanvas(t, scale = 1) {
   if (t.plate) return renderPlateCanvas(t).canvas;
   const { text, font, color, outline, outlineWidth, italic, bold } = t;
-  const size = 256;
+  const size = 256 * scale; // scale > 1: the same layout, sharper (high-resolution exports)
   const style = `${italic ? 'italic ' : ''}${bold ? '900 ' : '400 '}${size}px ${font}`;
   const meas = document.createElement('canvas').getContext('2d');
   meas.font = style;
   const lines = String(text || ' ').split('\n');
   const widths = lines.map((l) => meas.measureText(l).width);
-  const ow = Number(outlineWidth) || 0;
+  const ow = (Number(outlineWidth) || 0) * scale;
   const pad = Math.ceil(size * 0.08 + ow * 2);
   const lineH = size * 1.05;
   const w = Math.ceil(Math.max(...widths, 1) + pad * 2);
