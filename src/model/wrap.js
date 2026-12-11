@@ -739,6 +739,39 @@ export function wrapPart(geometry, partName) {
       const zT = gzx * s0 + gzy * c0;
       if (upT < 0 && Math.abs(upT) >= Math.abs(zT)) ang += Math.PI;
     }
+    // A strip lying at a slant (a diagonal brace, a bent tube's leg) would waste most of its rectangle in the atlas:
+    // turn it to lie along its own length, keeping as close to the chosen orientation as possible.
+    {
+      const box = (a) => {
+        const c = Math.cos(a), s = Math.sin(a);
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (let i = 0; i < u.length / 2; i++) {
+          const x = u[i * 2] * c - u[i * 2 + 1] * s, y = u[i * 2] * s + u[i * 2 + 1] * c;
+          x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+        }
+        return (x1 - x0) * (y1 - y0) * k * k;
+      };
+      const here = box(ang);
+      if (here > 0 && area / here < 0.35) {
+        let mx = 0, my = 0;
+        const n = u.length / 2;
+        for (let i = 0; i < n; i++) { mx += u[i * 2]; my += u[i * 2 + 1]; }
+        mx /= n; my /= n;
+        let sxx = 0, sxy = 0, syy = 0;
+        for (let i = 0; i < n; i++) {
+          const x = u[i * 2] - mx, y = u[i * 2 + 1] - my;
+          sxx += x * x; sxy += x * y; syy += y * y;
+        }
+        const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+        let best = ang, bd = Infinity;
+        for (let q = 0; q < 4; q++) {
+          const c = -th + (q * Math.PI) / 2;
+          const d = Math.abs(Math.atan2(Math.sin(c - ang), Math.cos(c - ang)));
+          if (d < bd) { bd = d; best = c; }
+        }
+        if (box(best) < 0.6 * here) ang = best;
+      }
+    }
     const cs = Math.cos(ang), sn = Math.sin(ang);
     // Which way the car points along the sheet's top and right edges (for the AI and the editor).
     const dirWord = (vs) => {

@@ -207,7 +207,67 @@ function fsaeBare() {
   return P;
 }
 
+/** A classic cigar-shaped single-seater: one-piece body from nose to tail, no wings, no sidepods, small wind
+ * screen, roll bar, exposed exhausts. */
+function cigar() {
+  const P = [];
+  const add = (name, g) => P.push({ name, geometry: g });
+  const FA = 1.15, RA = -1.15, R = 0.3, T = 0.68;
+  const body = loft([[2.0, 0.2, 0.36, 0.05], [1.7, 0.12, 0.48, 0.2], [1.0, 0.1, 0.6, 0.3], [0.2, 0.1, 0.62, 0.34], [-0.6, 0.1, 0.6, 0.33], [-1.4, 0.14, 0.5, 0.22], [-1.75, 0.2, 0.4, 0.08]], 2.2);
+  add('Body', cutAway(body, (x, y, z) => x < 0.5 && x > -0.3 && Math.abs(z) < 0.22 && y > 0.5));
+  add('Windscreen', cutAway(loft([[0.62, 0.55, 0.62, 0.24], [0.5, 0.55, 0.72, 0.25]], 2.2, 48, 4), (x, y, z) => y < 0.6 || x < 0.52));
+  add('Roll bar', tube([[-0.36, 0.55, -0.18], [-0.38, 0.85, -0.12], [-0.38, 0.9, 0], [-0.38, 0.85, 0.12], [-0.36, 0.55, 0.18]], 0.016, 24));
+  for (const s of [-1, 1]) add('Exhaust', tube([[-0.9, 0.35, s * 0.3], [-1.3, 0.42, s * 0.25], [-1.85, 0.48, s * 0.18]], 0.025, 16));
+  for (const ax of [FA, RA]) for (const s of [-1, 1]) {
+    const w = wheel(ax, s * T, R, ax > 0 ? 0.18 : 0.24);
+    add('Tyres', w.tyre);
+    add('Rims', w.rim);
+    for (const [y0, y1] of [[0.18, 0.16], [0.4, 0.36]]) add('Suspension', join([rod([ax, y0, s * (T - 0.1)], [ax + 0.2, y1, s * 0.3]), rod([ax, y0, s * (T - 0.1)], [ax - 0.2, y1, s * 0.3])]));
+  }
+  add('Driver', join([ellipsoid(0.14, 0.15, 0.13, -0.15, 0.78, 0), ellipsoid(0.25, 0.14, 0.2, 0.05, 0.5, 0)]));
+  return P;
+}
+
+/** A raised-nose F1-style car (no halo): front wing hung under the nose on pylons, sidepods with chimneys and
+ * winglets, airbox, two-element rear wing. */
+function highNose() {
+  const P = [];
+  const add = (name, g) => P.push({ name, geometry: g });
+  const FA = 1.75, RA = -1.6, R = 0.33, T = 0.75;
+  add('Nose cone', loft([[2.75, 0.3, 0.4, 0.05], [2.3, 0.3, 0.5, 0.1], [1.6, 0.3, 0.6, 0.17], [1.0, 0.25, 0.62, 0.24]], 2.4));
+  const chassis = loft([[1.0, 0.25, 0.62, 0.24], [0.4, 0.08, 0.66, 0.36], [-0.3, 0.06, 0.66, 0.4], [-0.7, 0.06, 0.66, 0.38]], 3.2);
+  add('Monocoque', cutAway(chassis, (x, y, z) => x < 0.42 && x > -0.32 && Math.abs(z) < 0.24 && y > 0.5));
+  add('Engine cover', loft([[-0.7, 0.06, 0.66, 0.38], [-0.9, 0.06, 0.95, 0.32], [-1.3, 0.06, 0.8, 0.26], [-2.0, 0.1, 0.45, 0.1]], 2.6));
+  for (const s of [-1, 1]) {
+    const S = s < 0 ? 'L' : 'R';
+    add(`Sidepod ${S}`, loft([[0.4, 0.1, 0.52, 0.1, s * 0.5], [0.1, 0.08, 0.58, 0.19, s * 0.53], [-0.6, 0.08, 0.5, 0.18, s * 0.5], [-1.3, 0.08, 0.28, 0.07, s * 0.4]], 2.4));
+    add(`Chimney ${S}`, clean(new THREE.CylinderGeometry(0.05, 0.06, 0.16, 16).translate(-0.5, 0.58, s * 0.52)));
+    add(`Sidepod winglet ${S}`, airfoil(0.16, 0.18, -0.1, 0.72, 10, s * 0.48));
+    add(`Bargeboard ${S}`, sidePlate([[1.05, 0.05], [0.5, 0.05], [0.5, 0.36], [0.85, 0.3]], 0.006, s * 0.66));
+    add(`Mirror ${S}`, join([ellipsoid(0.07, 0.04, 0.09, 0.4, 0.74, s * 0.55), rod([0.4, 0.62, s * 0.38], [0.4, 0.72, s * 0.52], 0.01)]));
+    add('Front wing endplate ' + S, sidePlate([[2.85, 0.03], [2.3, 0.03], [2.3, 0.25], [2.8, 0.27]], 0.012, s * 0.86));
+    add('Rear wing endplate ' + S, sidePlate([[-1.9, 0.5], [-2.55, 0.5], [-2.55, 1.0], [-1.95, 1.0]], 0.012, s * 0.5));
+  }
+  add('Floor', planPlate([[1.0, -0.25], [0.6, -0.7], [-1.4, -0.75], [-1.4, 0.75], [0.6, 0.7], [1.0, 0.25]], 0.012, 0.04));
+  add('Front wing main plane', airfoil(0.34, 1.7, 2.85, 0.06, 3));
+  add('Front wing flaps', airfoil(0.18, 1.6, 2.55, 0.12, 20));
+  add('Nose pylons', join([-0.07, 0.07].map((z) => sidePlate([[2.6, 0.1], [2.35, 0.1], [2.3, 0.32], [2.55, 0.32]], 0.01, z))));
+  add('Rear wing main plane', airfoil(0.34, 0.98, -1.95, 0.82, 8));
+  add('Rear wing flaps', airfoil(0.22, 0.98, -2.3, 0.95, 26));
+  add('Rear wing supports', sidePlate([[-2.0, 0.4], [-2.2, 0.4], [-2.2, 0.82], [-2.0, 0.82]], 0.012, 0));
+  for (const ax of [FA, RA]) for (const s of [-1, 1]) {
+    const w = wheel(ax, s * T, R, ax > 0 ? 0.3 : 0.36);
+    add('Tyres', w.tyre);
+    add('Rims', w.rim);
+    for (const [y0, y1] of [[0.2, 0.3], [0.46, 0.45]]) add('Suspension', join([rod([ax, y0, s * (T - 0.14)], [ax + 0.25, y1, s * 0.22], 0.016), rod([ax, y0, s * (T - 0.14)], [ax - 0.25, y1, s * 0.22], 0.016)]));
+  }
+  add('Driver', join([ellipsoid(0.15, 0.15, 0.13, 0.0, 0.7, 0), ellipsoid(0.3, 0.12, 0.22, 0.3, 0.42, 0)]));
+  return P;
+}
+
 export const CARS = {
+  cigar,
+  'high-nose': highNose,
   'fsae-procedural': () => buildDemoCar().map((p) => ({ name: p.name, geometry: p.geometry })),
   f1,
   'fsae-bare': fsaeBare,

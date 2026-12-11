@@ -21,6 +21,18 @@ in 3D or on flat 2D views, add logos and numbers as decals, then render previews
 - **AI plans** can use all of it: "blend", "keyline", "shadow", gradient "stops", radial gradients and the carbon types.
 - Fixed: print templates and the wrap-sheet backdrop showed washed-out colours (sRGB converted twice).
 
+## New in 1.5.1 (faster plan import and painting)
+
+Same preview, less waiting (checked pixel-for-pixel against 1.5.0 on a 68-layer plan):
+
+- **AI plan import up to 8× faster**: the livery is composited once at the end instead of after every layer,
+  each decal is drawn once (when first needed) instead of twice, and auto-coloured sponsors sample just the
+  few texels they need instead of re-blending the whole stack.
+- **Brush undo stores only what the stroke touched**: small undo steps instead of a whole-layer copy (16 MB at
+  2048 px, 64 MB at 4096 px), so undo and redo are quicker and use far less graphics memory.
+- **Painting under clipped layers**: a stroke on a layer that has clipped layers above it re-blends only the
+  area it touched.
+
 ## New in 1.5.0 (imported CAD works like the demo car)
 
 Importing the team's own CAD (STEP from Inventor, or STL/OBJ/IGES/GLB) now gives the same parts and the
@@ -43,6 +55,14 @@ numbers and the electrical symbol where it does on the demo car (it failed befor
   right part, mirroring is 100 % (except parts that really are one-sided), and the cockpit is found under a halo.
   Tubes (frames, braces, halo, exhaust) are told from plates by their volume-to-area ratio; leftover pieces of a
   multi-piece CAD body join the piece they touch.
+- **More part types**: camera pod (T-cam), cooling ducts, winglets, nose pylons, windscreen; chimneys and
+  louvres on a sidepod join it; an exposed engine and the cockpit interior (seat, coaming) get no livery.
+  Also tested on a 1960s-style cigar car (one-piece body, roll bar, exhausts, no wings) and a raised-nose
+  F1-style car (front wing hung on pylons, chimneys, sidepod winglets): every body in the right part.
+- **Slanted strips lie straight in the atlas**: a wrap sheet that fills under 35 % of its rectangle (a
+  diagonal brace, a tube's leg) is turned to lie along its length. Demo car 374 → 407 texels per metre,
+  imported ARG27 376 → 398; on a car with braced hoops the hoop's atlas space dropped from 4.0 to 0.4 m².
+  (A few roll-hoop and edge strips of the demo car turn, so art placed on those sheets moves with them.)
 - **Wrap fix**: a degenerate scrap that the flattening solver squashed to a line is laid flat by projection
   instead (one such scrap made a 2 km sheet and wrecked the atlas).
 - `node tools/test-cars/truth-report.mjs f1 --metrics` (or fsae-bare, fsae-procedural) runs recognition on a

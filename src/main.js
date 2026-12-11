@@ -2147,7 +2147,11 @@ class App {
     }
     const n = mode === 'update' ? 1 : plan.concepts.length;
     const before = this.engine.concepts.length;
-    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => applyPlan(this, plan, { mode }));
+    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => {
+      // Composite once at the end, not after every layer the plan adds.
+      this.engine.hold++;
+      return applyPlan(this, plan, { mode }).finally(() => this.engine.hold--);
+    });
     if (!res) return;
     try {
       this.engine.stashConcept();
