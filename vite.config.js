@@ -21,7 +21,7 @@ function supabaseCsp() {
 // Version of the car-preparation code: prepared cars cached by an older build are ignored automatically.
 function prepVersion() {
   const h = createHash('sha256');
-  for (const f of ['src/model/wrap.js', 'src/model/unwrap.js', 'src/model/orient.js', 'src/model/importers.js', 'src/model/demoCar.js', 'public/occt/worker.js', 'package-lock.json', 'public/demo/car.bin']) {
+  for (const f of ['src/model/wrap.js', 'src/model/unwrap.js', 'src/model/orient.js', 'src/model/importers.js', 'src/model/recognize.js', 'src/model/cockpit.js', 'src/model/demoCar.js', 'public/occt/worker.js', 'package-lock.json', 'public/demo/car.bin']) {
     h.update(readFileSync(new URL('./' + f, import.meta.url)));
   }
   return h.digest('hex').slice(0, 16);

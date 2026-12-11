@@ -6,6 +6,7 @@ import { PaintEngine, FINISHES, PATTERNS } from './paint/engine.js';
 import { rgbToHex } from './paint/gpu.js';
 import { importModel, warmCadReader } from './model/importers.js';
 import { normalizeParts, partsBox, applyMatrix } from './model/orient.js';
+import { recognizeParts } from './model/recognize.js';
 import { unwrapPartsParallel, warmPrepPool } from './model/prepPool.js';
 import { prepKey, getPrepared, putPrepared } from './io/prepCache.js';
 import { detectCockpit, cockpitOutline, cockpitText, cockpitWarnings } from './model/cockpit.js';
@@ -299,7 +300,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.4.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.5.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -463,7 +464,8 @@ class App {
       const quality = $('#importQuality').value;
       const size = Number($('#atlasSize').value);
       // Same file + same settings as a recent import: reuse the prepared car (geometry only, the livery starts blank).
-      const key = await prepKey(file.data, { name: file.name.toLowerCase().replace(/^.*\./, ''), quality, size }).catch(() => null);
+      const recognize = $('#recognizeParts') ? $('#recognizeParts').checked : true;
+      const key = await prepKey(file.data, { name: file.name.toLowerCase().replace(/^.*\./, ''), quality, size, recognize }).catch(() => null);
       const cached = key ? await getPrepared(key) : null;
       if (cached) {
         await this.setupModel(cached.parts, 1, file.name, { prepared: cached.stats });
@@ -474,8 +476,11 @@ class App {
       if (!res.parts.length) throw new Error('No geometry found in this file.');
       $('#busyText').textContent = 'Building paint layout…';
       await nextFrame();
-      await this.setupModel(res.parts, res.unitScale, file.name, { cacheKey: key });
-      this.status(`Imported ${file.name}: ${res.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s. Check the orientation in the Paint 2D side view (nose should point left in the Left view).`);
+      await this.setupModel(res.parts, res.unitScale, file.name, { cacheKey: key, recognize });
+      const r = this.recognition;
+      const paint = this.parts.filter((p) => p.paintable !== false).length;
+      const found = r ? ` Recognised ${paint} paintable parts${r.wheels ? `, ${r.wheels} wheels` : ''} and ${r.unpainted} groups that get no livery (${this.parts.filter((p) => p.paintable === false).map((p) => p.name.toLowerCase()).join(', ') || 'none'}); check them in the Car tab.` : '';
+      this.status(`Imported ${file.name}: ${this.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s.${found} Nose should point left in the Left view.`);
     });
   }
 
@@ -502,10 +507,19 @@ class App {
   async setupModel(parts, unitScale, sourceName, opts = {}) {
     if (this.team) this.team.detach();
     const size = Number($('#atlasSize').value);
+    this.recognition = null;
     if (opts.prepared) {
       this.stats = opts.prepared;
     } else {
       normalizeParts(parts, unitScale);
+      if (opts.recognize) {
+        // Imported CAD: find wheels, suspension, driver, wings, body... and name them like the demo car.
+        $('#busyText').textContent = 'Recognising car parts…';
+        await nextFrame();
+        const rec = recognizeParts(parts);
+        parts = rec.parts;
+        this.recognition = rec.report;
+      }
       const box = partsBox(parts);
       const carLen = box.getSize(new THREE.Vector3()).length();
       for (const p of parts) {
@@ -804,7 +818,9 @@ class App {
     ul.innerHTML = '';
     this.parts.forEach((p, i) => {
       const li = document.createElement('li');
-      li.innerHTML = `<input type="checkbox" title="Paintable" ${p.paintable ? 'checked' : ''}/><span class="vis ${p.visible === false ? 'off' : ''}" title="Show/hide">👁</span><span class="pname" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>`;
+      const tip = `${p.name}${p.cadName && p.cadName !== p.name ? `\nFrom CAD: ${p.cadName}` : ''}\nDouble-click to rename`;
+      li.innerHTML = `<input type="checkbox" title="Paintable" ${p.paintable ? 'checked' : ''}/><span class="vis ${p.visible === false ? 'off' : ''}" title="Show/hide">👁</span><span class="pname" title="${escapeHtml(tip)}">${escapeHtml(p.name)}</span>`;
+      li.querySelector('.pname').ondblclick = (e) => this.renamePartInline(i, e.target);
       li.querySelector('input').onchange = (e) => {
         p.paintable = e.target.checked;
         this.relayout(this.engine.size);
@@ -820,6 +836,52 @@ class App {
       ul.appendChild(li);
     });
     $('#atlasSize').value = String(this.engine.size);
+  }
+
+  /** Rename a part in place (parts list): its wrap sheets, panels and the AI instructions follow the new name. */
+  renamePartInline(i, span) {
+    const p = this.parts[i];
+    if (!p) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = p.name;
+    input.className = 'pname-edit';
+    span.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim().slice(0, 60);
+      if (ok && name && name !== p.name) {
+        if (this.parts.some((q, j) => j !== i && q.name === name)) this.status(`Another part is already called "${name}".`);
+        else this.renamePart(i, name);
+      }
+      this.renderParts();
+    };
+    input.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    };
+    input.onblur = () => finish(true);
+  }
+
+  renamePart(i, name) {
+    const p = this.parts[i];
+    const old = p.name;
+    p.name = name;
+    for (const sh of this.sheets) {
+      if (sh.partIndex !== i) continue;
+      sh.part = name;
+      if (sh.name.startsWith(`${old} / `)) sh.name = `${name} / ${sh.name.slice(old.length + 3)}`;
+    }
+    this.panelCache = null;
+    this.getPanels();
+    this.liveLink.modelChanged();
+    this.setDirty(true);
+    this.status(`Renamed "${old}" to "${name}".${/\b(L|R)\b/.test(old) !== /\b(L|R)\b/.test(name) ? ' Mirroring finds the twin part by shape, so it keeps working.' : ''}`);
   }
 
   // ------------------------------------------------------------------ project files
@@ -2510,7 +2572,7 @@ class App {
         for (let x = box.max.x - size.x * 0.25; x > box.min.x + size.x * 0.25; x -= 0.04) {
           for (let y = box.min.y + size.y * 0.15; y < box.min.y + size.y * 0.6; y += 0.03) {
             const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|nose|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             const flat = flatShare(this.viewport, place, dims);
             if (flat > 0.9) out.push({ place, score: flat + y * 0.2 - Math.abs(x - (box.min.x + box.max.x) / 2) * 0.1 });
@@ -2579,7 +2641,7 @@ class App {
         for (let x = box.min.x + size.x * 0.15; x < box.max.x - size.x * 0.3; x += 0.04) {
           for (let y = box.min.y + size.y * 0.12; y < box.min.y + size.y * 0.5; y += 0.03) {
             const hit = firstHit(new THREE.Raycaster(new THREE.Vector3(x, y, sz * (box.max.z + 1)), dir), this.viewport.allMeshes.filter((m) => m.visible));
-            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
+            if (!hit || !hit.object.userData.paintable || !/monocoque|sidepod|engine|cover|body|tub/i.test(this.parts[hit.object.userData.partIndex]?.name || '')) continue;
             const place = { center: hit.point.clone(), dir: dir.clone(), up: new THREE.Vector3(0, 1, 0) };
             // Keep clear of numbers and logos already on this side.
             const clash = avoid.some((L) => Math.abs(L.decal.center.x - x) < (L.decal.width + width) / 2 + 0.03 && Math.abs(L.decal.center.y - y) < (L.decal.width * L.decal.aspect + imgH) / 2 + 0.03);
@@ -3810,7 +3872,7 @@ function saveJson(key, v) {
 }
 
 try {
-  new App();
+  window.__liveryApp = new App(); // handle for automated tests
 } catch (err) {
   console.error(err);
   document.body.innerHTML = `<div style="padding:40px;color:#fff;font-family:sans-serif"><h2>Livery Studio could not start</h2><p>${escapeHtml(err.message || err)}</p><p>A GPU with WebGL 2 support is required.</p></div>`;

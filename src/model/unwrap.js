@@ -323,7 +323,29 @@ export function mirrorSheetAttr(parts, pi, locators = new Map()) {
 export function mirrorPartIndex(parts, pi) {
   const want = mirrorName(parts[pi].name);
   const mi = parts.findIndex((q, j) => j !== pi && q.paintable !== false && q.name === want);
-  return mi < 0 ? pi : mi;
+  if (mi >= 0) return mi;
+  // No L/R name (CAD names like "EP_1" / "EP_1_MIR", or a renamed part): the part whose shape is the mirror image.
+  const box = (j) => {
+    const g = parts[j].geometry;
+    if (!g || !g.getAttribute('position')) return null;
+    if (!g.boundingBox) g.computeBoundingBox();
+    return g.boundingBox;
+  };
+  const a = box(pi);
+  if (!a || a.isEmpty()) return pi;
+  const size = Math.max(a.max.x - a.min.x, a.max.y - a.min.y, a.max.z - a.min.z);
+  const tol = Math.max(0.005, 0.02 * size);
+  if (Math.abs(a.min.z + a.max.z) < tol) return pi; // symmetric itself
+  let best = pi;
+  let bestErr = tol;
+  parts.forEach((q, j) => {
+    if (j === pi || q.paintable === false) return;
+    const b = box(j);
+    if (!b || b.isEmpty()) return;
+    const err = Math.max(Math.abs(a.min.x - b.min.x), Math.abs(a.max.x - b.max.x), Math.abs(a.min.y - b.min.y), Math.abs(a.max.y - b.max.y), Math.abs(a.min.z + b.max.z), Math.abs(a.max.z + b.min.z));
+    if (err < bestErr) [best, bestErr] = [j, err];
+  });
+  return best;
 }
 
 const mirrorName = (n) => n.replace(/\b(L|R|Left|Right|LH|RH)\b/g, (m) => ({ L: 'R', R: 'L', Left: 'Right', Right: 'Left', LH: 'RH', RH: 'LH' })[m]);

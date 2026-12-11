@@ -31,7 +31,7 @@ export async function getPrepared(key) {
       g.setIndex(new THREE.BufferAttribute(p.index, 1));
       g.computeBoundingBox();
       g.computeBoundingSphere();
-      return { name: p.name, color: p.color, paintable: p.paintable, visible: true, geometry: g };
+      return { name: p.name, cadName: p.cadName || null, color: p.color, paintable: p.paintable, visible: true, geometry: g };
     });
     const stats = { ...rec.stats, sheets: rec.stats.sheets.map((sh) => ({ ...sh, normal: sh.normal ? new THREE.Vector3(...sh.normal) : null })) };
     touch(key, 0).catch(() => {});
@@ -50,7 +50,7 @@ export async function putPrepared(key, parts, stats) {
         const g = p.geometry;
         const attrs = {};
         for (const a of ATTRS) if (g.getAttribute(a)) attrs[a] = g.getAttribute(a).array.slice();
-        return { name: p.name, color: p.color || null, paintable: p.paintable !== false, attrs, index: Uint32Array.from(g.index.array) };
+        return { name: p.name, cadName: p.cadName || null, color: p.color || null, paintable: p.paintable !== false, attrs, index: Uint32Array.from(g.index.array) };
       }),
       stats: { ...stats, sheets: stats.sheets.map((sh) => ({ ...sh, normal: sh.normal ? [sh.normal.x, sh.normal.y, sh.normal.z] : null })) },
     };

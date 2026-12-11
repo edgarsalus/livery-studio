@@ -33,7 +33,7 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
     zip.file(dir + 'uv.bin', new Uint8Array(g.getAttribute('uv').array.slice().buffer));
     zip.file(dir + 'index.bin', new Uint8Array(Uint32Array.from(g.index.array).buffer));
     for (const a of ['sheet', 'msheet']) if (g.getAttribute(a)) zip.file(dir + a + '.bin', new Uint8Array(g.getAttribute(a).array.slice().buffer));
-    meta.parts.push({ name: p.name, paintable: p.paintable !== false, visible: p.visible !== false, color: p.color || null });
+    meta.parts.push({ name: p.name, cadName: p.cadName || null, paintable: p.paintable !== false, visible: p.visible !== false, color: p.color || null });
   });
   for (const c of engine.concepts) {
     const cm = { id: c.id, name: c.name, base: c.base, activeId: c.activeId, votes: c.votes || 0, scheme: c.scheme, plan: c.plan || null, layers: [] };

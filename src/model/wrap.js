@@ -524,11 +524,56 @@ function splitByExtent(T, tris) {
   return [...components(T, tris.filter(half), { smooth: false }), ...components(T, tris.filter((t) => !half(t)), { smooth: false })];
 }
 
+/**
+ * How much of its bounding rectangle (along its own main axes) a flattened region fills, and that rectangle's area
+ * in m². A thin strip that unrolls into an arc or a spiral fills almost nothing and wastes atlas space and vinyl.
+ */
+function fillOf(L, k, area) {
+  const u = L.uv;
+  const n = u.length / 2;
+  let mx = 0, my = 0;
+  for (let i = 0; i < n; i++) {
+    mx += u[i * 2];
+    my += u[i * 2 + 1];
+  }
+  mx /= n;
+  my /= n;
+  let sxx = 0, sxy = 0, syy = 0;
+  for (let i = 0; i < n; i++) {
+    const x = u[i * 2] - mx, y = u[i * 2 + 1] - my;
+    sxx += x * x;
+    sxy += x * y;
+    syy += y * y;
+  }
+  const a = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  const c = Math.cos(a), s = Math.sin(a);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const x = u[i * 2] * c + u[i * 2 + 1] * s, y = -u[i * 2] * s + u[i * 2 + 1] * c;
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+    y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  const rect = (x1 - x0) * (y1 - y0) * k * k;
+  return { fill: rect > 0 ? area / rect : 1, rect };
+}
+
 /** Flatten a region, splitting it until every piece unrolls with little stretch. */
 function flattenRegion(T, tris, depth, out, minArea) {
   const L = lscm(T, tris);
   const qa = L ? quality(T, tris, L) : { bad: 1, fold: 0, flipped: [] };
   const area = areaOf(T, tris);
+  // A strip that curls up in the flat (an edge band of a plate, a lip): cut it in half along its length until the
+  // pieces lie straight. Tessellation decides whether this happens, so imported CAD needs it more than the demo car.
+  if (L && tris.length >= 4 && depth <= MAX_DEPTH + 2) {
+    const { fill, rect } = fillOf(L, qa.scale, area);
+    if (fill < 0.12 && rect > 0.01) {
+      const halves = splitByExtent(T, tris).filter((h) => h.length);
+      if (halves.length >= 2) {
+        for (const h of halves) flattenRegion(T, h, depth + 1, out, minArea);
+        return;
+      }
+    }
+  }
   const peel = () => {
     // Cut the folded triangles out as their own little pieces so they can't smear over the sheet.
     const f = new Set(qa.flipped);

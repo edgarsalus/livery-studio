@@ -3,6 +3,24 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.5.0 (imported CAD works like the demo car)
+
+Importing the team's own CAD (STEP from Inventor, or STL/OBJ/IGES/GLB) now gives the same parts and the
+same results as the built-in demo car. Checked on ARG27_PRE.stp: the import finds the demo car's 19 paintable
+parts, mirrors 100 % of the surface (was 52 %), finds the cockpit opening (was put on a front wheel) and places
+numbers and the electrical symbol where it does on the demo car (it failed before).
+
+- **Part recognition** (Import → "Recognise car parts", on by default): finds the wheels, rims, suspension,
+  driver and small hardware and sets them to "no livery"; names the bodywork like the demo car (nose cone,
+  monocoque, engine cover, sidepods, undertray fences, floor, wing main planes, flaps, endplates L/R, roll
+  hoop, headrest), cutting a one-piece body at the front wheels and the main hoop. Left/right twins are found
+  by shape, so names like "EP_1" / "EP_1_MIR" mirror correctly. A whole car exported as one mesh (STL) is split
+  into its bodies first. Untick the option to keep the CAD bodies exactly as exported.
+- **Rename parts**: double-click a name in the Car tab. Hover a part to see which CAD bodies it came from.
+- **Sharper wrap sheets**: thin edge strips that curled up in the flat are now cut straight, which saves atlas
+  space: imported CAD 315 → 376 texels per metre, demo car 357 → 374.
+- `node tools/import-compare.mjs car.stp` prints the comparison against the demo car.
+
 ## New in 1.4.1 (big projects)
 
 Projects with many layers use far less memory, and switching to Sharp (4096 px) no longer runs out of
