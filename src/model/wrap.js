@@ -557,6 +557,56 @@ function fillOf(L, k, area) {
   return { fill: rect > 0 ? area / rect : 1, rect };
 }
 
+/** Keep a flattened region, unless the solver collapsed it to a line (a zero-thickness or degenerate scrap in
+ * imported CAD): then lay it flat by projecting it onto its own plane instead. */
+function emit(T, tris, L, qa, out) {
+  const u = L.uv;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let i = 0; i < u.length; i += 2) {
+    x0 = Math.min(x0, u[i]); x1 = Math.max(x1, u[i]);
+    y0 = Math.min(y0, u[i + 1]); y1 = Math.max(y1, u[i + 1]);
+  }
+  const flat = Math.max(x1 - x0, y1 - y0) * qa.scale;
+  const b = new THREE.Box3();
+  const v = new THREE.Vector3();
+  for (const w of L.local.keys()) b.expandByPoint(v.set(T.wpos[w * 3], T.wpos[w * 3 + 1], T.wpos[w * 3 + 2]));
+  const diag = b.getSize(v).length();
+  if (Number.isFinite(flat) && flat <= 4 * diag + 1e-3) {
+    out.push({ tris, L, scale: qa.scale, bad: qa.bad });
+    return;
+  }
+  const P = planar(T, tris, L.local);
+  const q = quality(T, tris, P);
+  out.push({ tris, L: P, scale: q.scale, bad: q.bad });
+}
+
+/** Projection of a region onto the plane of its average normal (same vertex numbering as the solver's). */
+function planar(T, tris, local) {
+  const N = new THREE.Vector3();
+  let big = tris[0];
+  for (const t of tris) {
+    N.x += T.fn[t * 3] * T.area[t];
+    N.y += T.fn[t * 3 + 1] * T.area[t];
+    N.z += T.fn[t * 3 + 2] * T.area[t];
+    if (T.area[t] > T.area[big]) big = t;
+  }
+  if (N.lengthSq() < 1e-14) N.set(T.fn[big * 3], T.fn[big * 3 + 1], T.fn[big * 3 + 2]);
+  if (N.lengthSq() < 1e-14) N.set(0, 1, 0);
+  N.normalize();
+  const a = Math.abs(N.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  const e1 = new THREE.Vector3().crossVectors(a, N).normalize();
+  const e2 = new THREE.Vector3().crossVectors(N, e1);
+  const uv = new Float64Array(local.size * 2);
+  for (const [w, i] of local) {
+    const x = T.wpos[w * 3], y = T.wpos[w * 3 + 1], z = T.wpos[w * 3 + 2];
+    uv[i * 2] = x * e1.x + y * e1.y + z * e1.z;
+    uv[i * 2 + 1] = x * e2.x + y * e2.y + z * e2.z;
+  }
+  const verts = new Array(local.size);
+  for (const [w, i] of local) verts[i] = w;
+  return { verts, uv, local };
+}
+
 /** Flatten a region, splitting it until every piece unrolls with little stretch. */
 function flattenRegion(T, tris, depth, out, minArea) {
   const L = lscm(T, tris);
@@ -586,7 +636,7 @@ function flattenRegion(T, tris, depth, out, minArea) {
   };
   const folded = qa.fold > 0.01;
   if (L && !folded && (qa.bad < BAD_OK || depth >= MAX_DEPTH || area < minArea * 2 || tris.length < 12)) {
-    out.push({ tris, L, scale: qa.scale, bad: qa.bad });
+    emit(T, tris, L, qa, out);
     return;
   }
   // Most of it folds over: a ring or a tube (the tub around the cockpit opening). Cut it in half rather than
@@ -601,7 +651,7 @@ function flattenRegion(T, tris, depth, out, minArea) {
   }
   if (folded && (depth >= MAX_DEPTH || tris.length < 12)) {
     if (depth <= MAX_DEPTH && peel()) return;
-    if (L) out.push({ tris, L, scale: qa.scale, bad: qa.bad });
+    if (L) emit(T, tris, L, qa, out);
     return;
   }
   let parts = splitByNormals(T, tris);
@@ -610,7 +660,7 @@ function flattenRegion(T, tris, depth, out, minArea) {
   if (parts.length < 2 && !folded) parts = mergeSmall(T, splitByExtent(T, tris), Math.max(minArea * 0.5, area * 0.04));
   if (parts.length < 2) {
     if (folded && depth <= MAX_DEPTH && peel()) return;
-    if (L) out.push({ tris, L, scale: qa.scale, bad: qa.bad });
+    if (L) emit(T, tris, L, qa, out);
     return;
   }
   for (const p of parts) flattenRegion(T, p, depth + 1, out, minArea);

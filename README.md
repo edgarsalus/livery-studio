@@ -16,6 +16,19 @@ numbers and the electrical symbol where it does on the demo car (it failed befor
   hoop, headrest), cutting a one-piece body at the front wheels and the main hoop. Left/right twins are found
   by shape, so names like "EP_1" / "EP_1_MIR" mirror correctly. A whole car exported as one mesh (STL) is split
   into its bodies first. Untick the option to keep the CAD bodies exactly as exported.
+- **Any single-seater or GT shape, any naming**: recognition works from geometry alone, so CAD with
+  meaningless names ("Solid17", "PRT-0042") or a completely different car still maps well. Tested with
+  generated cars whose true parts are known: a bare tube-frame FSAE car (side panels, frame, exhaust, engine,
+  radiator on one side), an F1-style car (halo, shark fin, airbox, bargeboards, mirrors, 5-element front wing,
+  beam wing, diffuser with fins, T-cam) and a GT3-style closed car (bumpers, splitter, bonnet, fenders, doors,
+  skirts, roof, glass, mirrors, deck, diffuser, swan-neck wing; also as one STL mesh). Every body lands in the
+  right part, mirroring is 100 % (except parts that really are one-sided), and the cockpit is found under a halo.
+  Tubes (frames, braces, halo, exhaust) are told from plates by their volume-to-area ratio; leftover pieces of a
+  multi-piece CAD body join the piece they touch.
+- **Wrap fix**: a degenerate scrap that the flattening solver squashed to a line is laid flat by projection
+  instead (one such scrap made a 2 km sheet and wrecked the atlas).
+- `node tools/test-cars/truth-report.mjs f1 --metrics` (or fsae-bare, fsae-procedural) runs recognition on a
+  test car with the names stripped and prints what each part was made of; `export-car.mjs` writes one as OBJ.
 - **Rename parts**: double-click a name in the Car tab. Hover a part to see which CAD bodies it came from.
 - **Sharper wrap sheets**: thin edge strips that curled up in the flat are now cut straight, which saves atlas
   space: imported CAD 315 → 376 texels per metre, demo car 357 → 374.

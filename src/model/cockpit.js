@@ -32,6 +32,8 @@ function heightFields(parts, box) {
   };
   for (const p of parts) {
     if (p.visible === false) continue;
+    // (a halo arches over the opening: it doesn't close it)
+    if (/^halo\b/i.test(String(p.name || ''))) continue;
     const isPaint = p.paintable !== false;
     const pos = p.geometry.getAttribute('position').array;
     const idx = p.geometry.index ? p.geometry.index.array : null;
@@ -134,7 +136,11 @@ export function detectCockpit(parts, box) {
   for (let c = 0; c < N; c++) mask[c] = seenDriver[c] || well[c];
   const comps = components(mask, nx, nz);
   const withDriver = comps.filter((cc) => cc.some((c) => seenDriver[c]));
-  const pool = withDriver.length ? withDriver : comps;
+  let pool = withDriver.length ? withDriver : comps;
+  // A single-seater's cockpit is on the centre line (z = 0): suspension seen past a sidepod is not one.
+  const kc = Math.round((0 - box.min.z) / STEP);
+  const central = pool.filter((cc) => cc.some((c) => Math.abs((c % nz) - kc) <= 2));
+  if (central.length) pool = central;
   let best = [];
   for (const cc of pool) if (cc.length > best.length) best = cc;
   if (best.length < 12) return none; // less than about 27 cm²: no opening
