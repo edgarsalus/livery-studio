@@ -30,9 +30,9 @@ const NAME_ROLES = [
 ];
 
 const GT_ORDER = ['Front bumper', 'Splitter', 'Bonnet', 'Front fender L', 'Front fender R', 'Door L', 'Door R', 'Side skirt L', 'Side skirt R', 'Rear fender L', 'Rear fender R', 'Roof', 'Windscreen', 'Side window L', 'Side window R', 'Rear screen', 'Pillars', 'Mirror L', 'Mirror R', 'Top panel', 'Rear deck', 'Rear bumper', 'Diffuser', 'Underbody', 'Body side L', 'Body side R'];
-const ORDER = ['Nose cone', 'Monocoque', 'Engine cover', 'Body', 'Headrest', 'Driver', 'Front wing main plane', 'Front wing flaps', 'Front wing endplate L', 'Front wing endplate R', 'Front wing inplates', 'Sidepod L', 'Undertray fence L', 'Sidepod R', 'Undertray fence R', 'Floor', 'Rear wing main plane', 'Rear wing flaps', 'Rear wing endplate L', 'Rear wing endplate R', 'Rear wing supports', 'Beam wing', 'Roll hoop', 'Halo', 'Diffuser', 'Bargeboard L', 'Bargeboard R', 'Side panel L', 'Side panel R', 'Mirror L', 'Mirror R'];
-const UNPAINTED_ORDER = ['Driver', 'Interior', 'Frame and tubes', 'Suspension', 'Tyres', 'Rims', 'Small hardware'];
-const UNPAINTED_ROLES = ['tyre', 'rim', 'suspension', 'driver', 'hardware', 'interior', 'frame'];
+const ORDER = ['Nose cone', 'Monocoque', 'Engine cover', 'Body', 'Headrest', 'Driver', 'Front wing main plane', 'Front wing flaps', 'Front wing endplate L', 'Front wing endplate R', 'Front wing inplates', 'Sidepod L', 'Undertray fence L', 'Sidepod R', 'Undertray fence R', 'Floor', 'Rear wing main plane', 'Rear wing flaps', 'Rear wing endplate L', 'Rear wing endplate R', 'Rear wing supports', 'Beam wing', 'Roll hoop', 'Halo', 'Diffuser', 'Bargeboard L', 'Bargeboard R', 'Side panel L', 'Side panel R', 'Mirror L', 'Mirror R', 'Cooling duct L', 'Cooling duct R', 'Winglet L', 'Winglet R', 'Nose pylons', 'Windscreen', 'Camera pod'];
+const UNPAINTED_ORDER = ['Driver', 'Interior', 'Engine', 'Frame and tubes', 'Suspension', 'Tyres', 'Rims', 'Small hardware'];
+const UNPAINTED_ROLES = ['tyre', 'rim', 'suspension', 'driver', 'hardware', 'interior', 'frame', 'engine'];
 
 // ---------------------------------------------------------------------------------------------- geometry helpers
 
@@ -553,7 +553,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
   let hoop = -1;
   info.forEach((m, i) => {
     if (role[i] && role[i] !== 'hardware') return;
-    const ok = m.box.max.y > 0.8 * H && m.size.x < 0.4 && Math.abs(m.centre.z) < 0.04 && m.size.z > 0.25 && m.size.y > 0.5 * H && (!fa || m.centre.x < fa.x) && (!ra || m.centre.x > ra.x);
+    const ok = m.box.max.y > 0.8 * H && m.size.x < 0.4 && Math.abs(m.centre.z) < 0.04 && m.size.z > 0.25 && (m.size.y > 0.5 * H || (m.size.y > 0.3 * H && tubeLike(m))) && (!fa || m.centre.x < fa.x) && (!ra || m.centre.x > ra.x);
     if (ok && (hoop < 0 || m.box.max.y > info[hoop].box.max.y)) hoop = i;
   });
   if (closed) hoop = -1;
@@ -578,6 +578,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const mn = Math.min(s.x, s.y, s.z);
     if (Math.abs(m.centre.z) < 0.04 && mn > 0.18 && mx < 0.45 && mx < 1.6 * mn && m.centre.y > 0.45 * H) role[i] = 'driver';
   });
+  const hasDriver = role.includes('driver');
   // Other pieces of a driver body (a torso exported with the helmet) are the driver too.
   {
     const base = (i) => String(parts[i].cadName || '').replace(/\s*#\d+$/, '');
@@ -611,7 +612,8 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
       const centred = Math.abs(c.x - cx) < hx + 0.03 && Math.abs(c.z - cz) < hz + 0.03;
       const fits = b.min.x > cx - hx - 0.3 && b.max.x < cx + hx + 0.3 && b.min.z > cz - hz - 0.15 && b.max.z < cz + hz + 0.15;
       const inside = centred && fits && b.max.y < cockpit.rim + 0.35 && !tubeLike(m);
-      if (inside) role[i] = 'driver';
+      // (no driver in the CAD: what sits in the opening is the seat, the coaming, the steering wheel)
+      if (inside) role[i] = hasDriver ? 'driver' : 'interior';
     });
   }
 
@@ -691,14 +693,19 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     // Endplates: the outermost upright plates; other upright plates are inplates (front) or supports (rear).
     const plates = ids.filter(plate);
     const outer = plates.length ? Math.max(...plates.map((i) => Math.abs(info[i].centre.z))) : 0;
-    const spans = ids.filter((i) => !plate(i));
+    const centrePlate = (i) => Math.abs(info[i].centre.z) < 0.12 && info[i].size.z < 0.3 * Math.max(info[i].size.x, info[i].size.y) && info[i].size.z < 0.25;
+    const spans = ids.filter((i) => !plate(i) && !centrePlate(i));
     const main = spans.length ? spans.reduce((b, i) => (info[i].area > info[b].area ? i : b)) : -1;
     for (const i of ids) {
       if (plate(i)) role[i] = Math.abs(info[i].centre.z) > outer - 0.05 ? `${w}-end` : `${w}-in`;
+      // (upright plates on the centre line: the pylons a front wing hangs from, a rear wing's centre support)
+      else if (centrePlate(i)) role[i] = w === 'fwing' ? 'pylon' : 'rwing-in';
       else role[i] = i === main ? `${w}-main` : `${w}-flap`;
     }
   }
 
+  // (touching a much bigger body: a chimney on a sidepod, not a mirror on a stalk)
+  const touchesBody = (i) => info.some((o, j) => j !== i && o.area > 5 * info[i].area && !tubeLike(o) && !UNPAINTED_ROLES.includes(role[j]) && o.box.clone().expandByScalar(0.01).intersectsBox(info[i].box));
   if (!closed) {
     info.forEach((m, i) => {
       if (role[i] || tubeLike(m)) return;
@@ -707,9 +714,13 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
       // Beam wing: a spanwise element low behind the rear axle.
       if (ra && m.centre.x < ra.x && m.size.z > 0.4 && Math.min(m.size.x, m.size.y) < 0.12 && m.centre.y > 0.25 * H) role[i] = 'rwing-beam';
       // Mirrors: small bodies out to the side above the sidepods.
-      else if (between && m.size.length() < 0.35 && Math.abs(m.centre.z) > 0.3 && m.centre.y > 0.5 * H && !thinZ) role[i] = 'mirror';
+      else if (between && m.size.length() < 0.35 && Math.abs(m.centre.z) > 0.3 && m.centre.y > 0.5 * H && !thinZ && Math.min(m.size.x, m.size.y, m.size.z) > 0.055 && !touchesBody(i)) role[i] = 'mirror';
+      // Small thin aero pieces up on the side (sidepod winglets, flow conditioners).
+      else if (between && m.size.length() < 0.4 && Math.abs(m.centre.z) > 0.2 && m.centre.y > 0.35 * H && m.nmax > 0.75 && !touchesBody(i)) role[i] = 'winglet';
       // Upright plates beside the tub: big ones are side panels, small ones ahead of the sidepods are bargeboards.
       else if (between && thinZ && Math.abs(m.centre.z) > 0.2 && m.box.max.y < 0.6 * H) role[i] = m.size.x > 0.25 * L ? (m.box.min.y < 0.05 * H && m.box.max.y < 0.3 * H ? 'fence' : 'sidepanel') : 'bargeboard';
+      // Cooling ducts, radiator inlets, small winglets low beside the tub.
+      else if (between && !thinZ && Math.abs(m.centre.z) > 0.2 && m.size.length() < 0.45 && m.centre.y < 0.35 * H) role[i] = 'duct';
     });
   }
   // Rear wing supports: thin plates under the rear wing that touch it.
@@ -733,12 +744,30 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     });
     if (!changed) break;
   }
+  // (a stalk or bracket that came in one CAD body with a painted piece goes with that piece)
+  const stalk = (i) => {
+    const b = String(parts[i].cadName || '');
+    if (!/#\d+$/.test(b)) return false;
+    const base = b.replace(/\s*#\d+$/, '');
+    const near = info[i].box.clone().expandByScalar(0.02);
+    return info.some((o, j) => j !== i && role[j] && !UNPAINTED_ROLES.includes(role[j]) && String(parts[j].cadName || '').replace(/\s*#\d+$/, '') === base && near.intersectsBox(o.box));
+  };
   // Bare tube frames, exhaust pipes and other tubes still unexplained: no livery.
   if (!closed) {
     info.forEach((m, i) => {
-      if (!role[i] && tubeLike(m) && m.size.length() < 0.6 * L) role[i] = 'frame';
+      if (!role[i] && tubeLike(m) && m.size.length() < 0.6 * L && !stalk(i)) role[i] = 'frame';
     });
   }
+  // Windscreen: a thin piece across the front edge of the cockpit opening, above the rim.
+  if (cockpit && cockpit.found && !closed) {
+    const [cx] = cockpit.centre;
+    const [hx, hz] = cockpit.half;
+    info.forEach((m, i) => {
+      if (role[i]) return;
+      if (Math.abs(m.centre.z) < 0.05 && Math.min(m.size.x, m.size.y, m.size.z) < 0.15 && m.box.max.y > cockpit.rim + 0.03 && m.centre.x > cx + hx - 0.15 && m.centre.x < cx + hx + 0.3 && m.size.z > 1.2 * hz && m.size.length() < 1) role[i] = 'screen';
+    });
+  }
+  const frameBoxes = info.filter((m, i) => role[i] === 'frame').map((m) => m.box.clone().expandByScalar(0.02));
   // Open-wheel bodywork in pieces: the floor, the diffuser, and more centre-line bodywork (nose, tub, engine cover).
   if (!closed) {
     const W = total.max.z - total.min.z;
@@ -750,9 +779,24 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
       else if (Math.abs(m.centre.z) < 0.06 && m.size.z > 0.12 && (m.size.y > 0.06 || m.size.x > 0.2) && m.centre.y < 0.75 * H) {
         const noseFrom = fa ? fa.x : midX + 0.25 * L;
         role[i] = m.centre.x > noseFrom ? 'nose' : m.centre.x > hoopX - 0.05 ? 'tub' : 'cover';
+        // An engine, accumulator or tank in a bare frame (frame tubes run around it) is not bodywork.
+        if (role[i] === 'cover' && m.size.x < 0.2 * L && frameBoxes.some((b) => b.intersectsBox(m.box))) role[i] = 'engine';
       }
     });
+    // Pieces boxed in by the engine cover or tub and hardly seen from above (an accumulator, a tank): inside.
+    const shells = info.map((m, i) => i).filter((i) => ['cover', 'tub', 'nose', 'body'].includes(role[i]));
+    info.forEach((m, i) => {
+      if (!['cover', 'tub', 'nose', 'engine'].includes(role[i])) return;
+      const foot = Math.max(1e-6, m.size.x * m.size.z);
+      const inside = shells.some((j) => j !== i && info[j].area > 1.5 * m.area && info[j].box.clone().expandByScalar(0.03).containsBox(m.box));
+      if (inside && vis.top[i] < 0.35 * foot) role[i] = 'interior';
+    });
   }
+  // A small box on top of the car on the centre line (a T-cam, a camera pod, a pitot): its own paintable part.
+  info.forEach((m, i) => {
+    if (role[i] || closed) return;
+    if (Math.abs(m.centre.z) < 0.03 && m.size.length() < 0.25 && m.box.min.y > 0.6 * H) role[i] = 'camera';
+  });
 
   // Sidepods / undertray: big low bodywork either side of the tub between the axles.
   info.forEach((m, i) => {
@@ -760,6 +804,13 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const between = (!fa || m.centre.x < fa.x + (fa ? fa.r : 0)) && (!ra || m.centre.x > ra.x);
     if (!closed && between && Math.abs(m.centre.z) > 0.12 && m.centre.y < 0.4 * H && m.size.x > 0.2 * L && m.size.z > 0.06) role[i] = 'sidepod';
   });
+  // Small add-ons sitting on a sidepod (chimneys, louvres, blisters) are part of it.
+  {
+    const pods = info.filter((m, i) => role[i] === 'sidepod').map((m) => m.box.clone().expandByScalar(0.01));
+    info.forEach((m, i) => {
+      if (!role[i] && m.size.length() < 0.4 && Math.abs(m.centre.z) > 0.12 && pods.some((b) => b.intersectsBox(m.box))) role[i] = 'sidepod';
+    });
+  }
 
   // Closed cars: name the panels by where they sit and which way they face.
   let shellSplit = null; // one-piece closed shell: triangle lists per panel name
@@ -880,6 +931,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     }
   }
   const hasFloor = role.some((r) => r === 'floor' || r === 'fence');
+  if (globalThis.process?.env?.RECOG_DEBUG) info.forEach((m, i) => console.log('dbg', String(parts[i].cadName).padEnd(12), String(role[i]).padEnd(12), 'c', m.centre.toArray().map((v) => v.toFixed(2)).join(','), 's', m.size.toArray().map((v) => v.toFixed(2)).join(','), 'A', m.area.toFixed(3), 'vis', vis.area[i].toFixed(3), 'top', vis.top[i].toFixed(3), 'nmax', m.nmax.toFixed(2)));
   // 4. Build the final parts.
   const groups = new Map(); // name -> {geos, paintable, cad: []}
   const add = (name, geometry, paintable, cad, color) => {
@@ -889,7 +941,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     G.geos.push(geometry);
     if (cad) G.cad.add(cad);
   };
-  const NAMED = { halo: 'Halo', frame: 'Frame and tubes', 'rwing-beam': 'Beam wing', floor: 'Floor', diffuser: 'Diffuser', nose: 'Nose cone', tub: 'Monocoque', cover: 'Engine cover', interior: 'Interior', tyre: 'Tyres', rim: 'Rims', suspension: 'Suspension', driver: 'Driver', hardware: 'Small hardware', hoop: 'Roll hoop', headrest: 'Headrest', 'fwing-main': 'Front wing main plane', 'fwing-flap': 'Front wing flaps', 'fwing-in': 'Front wing inplates', 'rwing-main': 'Rear wing main plane', 'rwing-flap': 'Rear wing flaps', 'rwing-in': 'Rear wing supports' };
+  const NAMED = { screen: 'Windscreen', pylon: 'Nose pylons', camera: 'Camera pod', engine: 'Engine', halo: 'Halo', frame: 'Frame and tubes', 'rwing-beam': 'Beam wing', floor: 'Floor', diffuser: 'Diffuser', nose: 'Nose cone', tub: 'Monocoque', cover: 'Engine cover', interior: 'Interior', tyre: 'Tyres', rim: 'Rims', suspension: 'Suspension', driver: 'Driver', hardware: 'Small hardware', hoop: 'Roll hoop', headrest: 'Headrest', 'fwing-main': 'Front wing main plane', 'fwing-flap': 'Front wing flaps', 'fwing-in': 'Front wing inplates', 'rwing-main': 'Rear wing main plane', 'rwing-flap': 'Rear wing flaps', 'rwing-in': 'Rear wing supports' };
   const keepName = (i) => {
     const n = String(parts[i].cadName || '').replace(/\s*#\d+$/, '').trim();
     if (!n || GENERIC.test(n)) return null;
@@ -904,7 +956,7 @@ export function recognizeParts(input, { splitSingle = true } = {}) {
     const cad = p.cadName;
     if (NAMED[r]) return add(NAMED[r], g, !UNPAINTED_ROLES.includes(r), cad, p.color);
     if (r && r.startsWith('gt:')) return add(r.slice(3), g, true, cad, p.color);
-    if (r === 'mirror' || r === 'bargeboard' || r === 'sidepanel' || r === 'fence') return add(`${{ mirror: 'Mirror', bargeboard: 'Bargeboard', sidepanel: 'Side panel', fence: 'Undertray fence' }[r]} ${sideOf(m.centre.z)}`, g, true, cad, p.color);
+    if (r === 'mirror' || r === 'bargeboard' || r === 'sidepanel' || r === 'fence' || r === 'duct' || r === 'winglet') return add(`${{ mirror: 'Mirror', bargeboard: 'Bargeboard', sidepanel: 'Side panel', fence: 'Undertray fence', duct: 'Cooling duct', winglet: 'Winglet' }[r]} ${sideOf(m.centre.z)}`, g, true, cad, p.color);
     if (r === 'fwing-end' || r === 'rwing-end') return add(`${r === 'fwing-end' ? 'Front' : 'Rear'} wing endplate ${sideOf(m.centre.z)}`, g, true, cad, p.color);
     if (r === 'shell') {
       for (const [name, tris] of shellSplit.get(i)) add(name, subset(g, tris), true, cad, p.color);

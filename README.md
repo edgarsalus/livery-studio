@@ -25,6 +25,14 @@ numbers and the electrical symbol where it does on the demo car (it failed befor
   right part, mirroring is 100 % (except parts that really are one-sided), and the cockpit is found under a halo.
   Tubes (frames, braces, halo, exhaust) are told from plates by their volume-to-area ratio; leftover pieces of a
   multi-piece CAD body join the piece they touch.
+- **More part types**: camera pod (T-cam), cooling ducts, winglets, nose pylons, windscreen; chimneys and
+  louvres on a sidepod join it; an exposed engine and the cockpit interior (seat, coaming) get no livery.
+  Also tested on a 1960s-style cigar car (one-piece body, roll bar, exhausts, no wings) and a raised-nose
+  F1-style car (front wing hung on pylons, chimneys, sidepod winglets): every body in the right part.
+- **Slanted strips lie straight in the atlas**: a wrap sheet that fills under 35 % of its rectangle (a
+  diagonal brace, a tube's leg) is turned to lie along its length. Demo car 374 → 407 texels per metre,
+  imported ARG27 376 → 398; on a car with braced hoops the hoop's atlas space dropped from 4.0 to 0.4 m².
+  (A few roll-hoop and edge strips of the demo car turn, so art placed on those sheets moves with them.)
 - **Wrap fix**: a degenerate scrap that the flattening solver squashed to a line is laid flat by projection
   instead (one such scrap made a 2 km sheet and wrecked the atlas).
 - `node tools/test-cars/truth-report.mjs f1 --metrics` (or fsae-bare, fsae-procedural) runs recognition on a
