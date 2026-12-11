@@ -3,6 +3,23 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.4.2 (smoother)
+
+Everyday editing on big projects is much snappier, with the same preview (live view checked pixel-for-pixel
+against a full redraw after drags, strokes, opacity changes, undo and hiding layers).
+
+- **Editing the selected layer only redoes the last step**: moving, rotating or resizing a decal, the opacity
+  slider, brush strokes and their undo no longer re-blend every other layer.
+- **Clicking a layer is instant**: the layer stack is re-split around it in the background, and moving up the
+  stack only adds the layers in between.
+- **Hiding or changing another layer** redoes only the half of the stack (below or above the selected layer)
+  that holds it.
+- **Decal drags redraw only the area under the decal**, not the whole texture.
+- **Smarter memory budget**: when a big project is just over the layer budget, only a few layers are redrawn
+  per update instead of all of them.
+- **Layer panel patched in place** (no rebuild on every slider step), auto-colour picks read one texel, and
+  saves/auto-saves pack the project in a background worker.
+
 ## New in 1.4.1 (big projects)
 
 Projects with many layers use far less memory, and switching to Sharp (4096 px) no longer runs out of

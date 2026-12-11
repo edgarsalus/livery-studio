@@ -299,7 +299,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.4.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.4.2${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -3122,34 +3122,88 @@ class App {
   }
 
   renderLayers() {
+    // Patch the list in place: only rows whose content changed are rewritten (big projects have many layers).
     const ul = $('#layerList');
-    ul.innerHTML = '';
     const layers = [...this.engine.layers].reverse();
-    if (!layers.length) ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
-    for (const L of layers) {
-      const li = document.createElement('li');
-      if (L.id === this.engine.activeId) li.classList.add('sel');
-      const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
-      li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
-      li.onclick = () => this.engine.selectLayer(L.id);
-      li.querySelector('.eye').onclick = (e) => {
-        e.stopPropagation();
-        this.engine.setLayerProps(L, { visible: !L.visible });
-      };
-      li.querySelector('.name').ondblclick = (e) => {
-        e.stopPropagation();
-        this.inlineRename(e.target, L.name, (v) => (v !== L.name ? this.engine.setLayerProps(L, { name: v }) : this.renderLayers()));
-      };
-      ul.appendChild(li);
+    if (!this.layerRows) this.layerRows = new Map();
+    const rows = this.layerRows;
+    if (!layers.length) {
+      rows.clear();
+      ul.innerHTML = '<li class="empty">No layers yet. Shift+A adds one.</li>';
+    } else {
+      const empty = ul.querySelector('.empty');
+      if (empty) empty.remove();
+      const live = new Set();
+      layers.forEach((L, i) => {
+        live.add(L.id);
+        let li = rows.get(L.id);
+        if (!li) {
+          li = document.createElement('li');
+          li.onclick = () => this.engine.selectLayer(li.layer.id);
+          rows.set(L.id, li);
+        }
+        li.layer = L;
+        li.classList.toggle('sel', L.id === this.engine.activeId);
+        const kind = L.type === 'decal' ? (L.kind === 'text' ? 'TEXT' : L.kind === 'art' ? 'ART' : 'IMAGE') : L.type === 'pattern' ? 'PATTERN' : L.type === 'stripe' ? 'STRIPE' : 'PAINT';
+        const sig = `${L.visible}|${L.clip}|${kind}|${L.locked}|${L.name}`;
+        if (li.sig !== sig) {
+          li.sig = sig;
+          li.innerHTML = `<span class="eye ${L.visible ? '' : 'off'}" title="Show/hide (H)">👁</span>${L.clip ? '<span class="clip" title="Clipped to the layer below">↳</span>' : ''}<span class="kind">${kind}</span><span class="name">${escapeHtml(L.name)}</span>${L.locked ? '🔒' : ''}`;
+          li.querySelector('.eye').onclick = (e) => {
+            e.stopPropagation();
+            this.engine.setLayerProps(li.layer, { visible: !li.layer.visible });
+          };
+          li.querySelector('.name').ondblclick = (e) => {
+            e.stopPropagation();
+            const M = li.layer;
+            this.inlineRename(e.target, M.name, (v) => (v !== M.name ? this.engine.setLayerProps(M, { name: v }) : ((li.sig = null), this.renderLayers())));
+          };
+        }
+        if (ul.children[i] !== li) ul.insertBefore(li, ul.children[i] || null);
+      });
+      for (const [id, li] of rows) if (!live.has(id)) { li.remove(); rows.delete(id); }
     }
-    this.renderLayerProps();
+    // While a slider or colour picker in the layer panel is being dragged, the panel already shows the value:
+    // rebuilding it would cost a full panel per frame (and lose the drag). It is refreshed when the drag ends.
+    if (this.propsLive()) this.propsStale = true;
+    else this.renderLayerProps();
     this.updateModeUi();
+  }
+
+  propsLive() {
+    const box = $('#layerProps');
+    if (!this.propsHooked) {
+      this.propsHooked = true;
+      box.addEventListener('pointerdown', () => (this.propsDrag = true));
+      const end = () => {
+        if (!this.propsDrag) return;
+        this.propsDrag = false;
+        if (this.propsStale) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      };
+      window.addEventListener('pointerup', end);
+      window.addEventListener('pointercancel', end);
+      box.addEventListener('focusout', () => {
+        if (this.propsStale && !this.propsDrag) {
+          this.propsStale = false;
+          requestAnimationFrame(() => this.renderLayerProps());
+        }
+      });
+    }
+    const a = document.activeElement;
+    const inBox = a && box.contains(a);
+    if (this.propsDrag && inBox) return true;
+    return !!(inBox && a.type === 'color' && this.engine.active && box.dataset.layer === this.engine.active.id);
   }
 
   renderLayerProps() {
     const box = $('#layerProps');
     const L = this.engine.active;
     box.innerHTML = '';
+    box.dataset.layer = L ? L.id : '';
+    this.propsStale = false;
     if (!L) {
       box.innerHTML = '<span class="muted full">Select a layer.</span>';
       return;
@@ -3199,9 +3253,9 @@ class App {
     row('Lock', check(L.locked, (v) => this.engine.setLayerProps(L, { locked: v }), ' Locked'));
 
     // Vector artwork stays editable: its colours, and the shapes themselves in the sheet editor.
-    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? new TextDecoder().decode(L.image.bytes) : null;
+    const svgText = L.type === 'decal' && L.image && L.image.mime === 'image/svg+xml' ? svgInfo(L.image.bytes).text : null;
     if (svgText) {
-      const cols = svgColors(svgText);
+      const cols = svgInfo(L.image.bytes).colors;
       if (cols.length) {
         const chips = document.createElement('div');
         chips.className = 'color-chips';
@@ -3814,4 +3868,16 @@ try {
 } catch (err) {
   console.error(err);
   document.body.innerHTML = `<div style="padding:40px;color:#fff;font-family:sans-serif"><h2>Livery Studio could not start</h2><p>${escapeHtml(err.message || err)}</p><p>A GPU with WebGL 2 support is required.</p></div>`;
+}
+
+/** Decoded SVG text and its colours, cached per image (the layer panel is rebuilt often). */
+const svgInfoCache = new WeakMap();
+function svgInfo(bytes) {
+  let v = svgInfoCache.get(bytes);
+  if (!v) {
+    const text = new TextDecoder().decode(bytes);
+    v = { text, colors: svgColors(text) };
+    svgInfoCache.set(bytes, v);
+  }
+  return v;
 }
