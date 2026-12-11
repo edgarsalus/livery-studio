@@ -163,4 +163,21 @@ const sheet = await page.evaluate(async () => {
 save('sheet-hires.png', sheet.hi);
 save('sheet-editor.png', sheet.lo);
 console.log('sheet', sheet.name, sheet.w, sheet.h, sheet.t.toFixed(0), 'ms');
+// The real export commands (web build: files arrive as downloads): GLB, texture maps, wrap templates.
+await page.evaluate(() => { document.querySelector('#exportRes').value = '4096'; document.querySelector('#wtPpm').value = '2'; document.querySelector('#wtWhich').value = 'current'; });
+for (const cmd of ['exportGlb', 'exportWrapTemplates']) {
+  const t1 = Date.now();
+  const dl = page.waitForEvent('download', { timeout: 600000 }).catch((e) => ({ failed: e.message }));
+  await page.evaluate(async (c) => {
+    const app = window.__liveryApp;
+    if (c === 'exportWrapTemplates') {
+      const sh = app.sheets.filter((s) => s.part === 'Sidepod L').sort((a, b) => b.area - a.area)[0];
+      app.sheetEditor.target = { sheet: sh };
+    }
+    await app[c]();
+  }, cmd);
+  const d = await dl;
+  if (d.failed) console.log(cmd, 'no download', d.failed);
+  else { const p = `${out}/${d.suggestedFilename()}`; await d.saveAs(p); console.log(cmd, d.suggestedFilename(), (Date.now() - t1) + ' ms'); }
+}
 await browser.close();
