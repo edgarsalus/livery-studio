@@ -3,6 +3,24 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.6.0 (sharper textures, richer designs)
+
+- **High-resolution exports.** Logos, text, patterns, stripes and wrap-sheet art are redrawn at full resolution when you
+  export, instead of being cut from the editing texture (one 2048/4096 px texture for the whole car, about 2.6/1.3 mm per
+  pixel). Blender, GLB and texture-map exports default to 8192 px ("Export texture" in the Export tab). Print templates
+  render every panel at the chosen px/mm (now up to 12 px/mm, 300 dpi), so fine print and logo edges stay crisp. The work is
+  done in 2048 px tiles, so memory use doesn't grow with the output size. Free-hand paint is scaled up smoothly.
+- **High-res preview renders.** Render tab: "High-res textures" draws the car with 8192 px textures for the still renders.
+- **Sharper decals in the editor.** Logos and artwork are filtered for the texture's pixel size (no shimmering, cleaner edges).
+- **Outlines and drop shadows** on logos, text and wrap-sheet art (layer properties: Outline, Shadow; sizes in mm).
+- **Blend modes** for every layer: multiply, screen, overlay, soft light, hard light, add, darken, lighten, difference.
+  They change colour only (the finish underneath stays). Blend layers above the selected layer are composited live.
+- **Multi-colour and radial gradients**: "+ More colours" on a gradient layer adds colour stops; Shape: Radial.
+- **Exposed carbon**: realistic 2x2 twill, plain weave, forged and unidirectional carbon patterns (fibre detail fades out
+  instead of shimmering when the texture is too coarse to show it), plus topographic lines, camo and flow lines.
+- **AI plans** can use all of it: "blend", "keyline", "shadow", gradient "stops", radial gradients and the carbon types.
+- Fixed: print templates and the wrap-sheet backdrop showed washed-out colours (sRGB converted twice).
+
 ## New in 1.5.0 (imported CAD works like the demo car)
 
 Importing the team's own CAD (STEP from Inventor, or STL/OBJ/IGES/GLB) now gives the same parts and the

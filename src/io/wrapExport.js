@@ -5,15 +5,18 @@ import { sheetOutline } from '../model/wrap.js';
 
 const PT = 72 / 25.4; // PDF points per mm
 
-/** Livery on one sheet with `bleed` mm of paint carried past the edge. Returns a canvas (px/mm = ppm). */
-export function sheetCanvas(engine, sheet, ppm, bleed) {
+/**
+ * Livery on one sheet with `bleed` mm of paint carried past the edge. Returns a canvas (px/mm = ppm).
+ * hires: a HiResRenderer: every layer is drawn at the print resolution (else the editing texture is resampled).
+ */
+export async function sheetCanvas(engine, sheet, ppm, bleed, hires = null) {
   const vb = [-bleed, -bleed, sheet.w + bleed * 2, sheet.h + bleed * 2];
   let k = ppm;
   const maxPx = 8192;
   if (Math.max(vb[2], vb[3]) * k > maxPx) k = maxPx / Math.max(vb[2], vb[3]);
   const w = Math.max(4, Math.round(vb[2] * k));
   const h = Math.max(4, Math.round(vb[3] * k));
-  const px = engine.renderSheetPixels(sheet, vb, w, h);
+  const px = hires ? await hires.renderSheet(sheet, vb, w, h) : engine.renderSheetPixels(sheet, vb, w, h);
   const src = document.createElement('canvas');
   src.width = w;
   src.height = h;
@@ -197,7 +200,7 @@ function canvasBytes(canvas, type, q) {
  * Build the template package. sheets: the sheets to export; all: every sheet (for seam names).
  * Returns zip bytes with one SVG per sheet, a combined PDF and a README.
  */
-export async function wrapTemplates({ engine, parts, sheets, all, ppm = 4, bleed = 5, project = '', vectorFor = () => [], onProgress = () => {} }) {
+export async function wrapTemplates({ engine, parts, sheets, all, ppm = 4, bleed = 5, project = '', vectorFor = () => [], onProgress = () => {}, hires = null }) {
   const zip = new JSZip();
   const margin = 18;
   const pages = [];
@@ -207,7 +210,7 @@ export async function wrapTemplates({ engine, parts, sheets, all, ppm = 4, bleed
     await new Promise((r) => setTimeout(r, 0));
     const part = parts[sheet.partIndex];
     const loops = sheetOutline(part.geometry, sheet.id, part.geometry.getAttribute('sheet'), 0.5);
-    const { canvas, vb } = sheetCanvas(engine, sheet, ppm, bleed);
+    const { canvas, vb } = await sheetCanvas(engine, sheet, ppm, bleed, hires);
     const png = await canvasBytes(canvas, 'image/png');
     let b64 = '';
     for (let o = 0; o < png.length; o += 0x8000) b64 += String.fromCharCode.apply(null, png.subarray(o, o + 0x8000));

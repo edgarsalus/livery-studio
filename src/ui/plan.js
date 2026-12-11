@@ -2,7 +2,7 @@
 // AI chat of their choice (with the car's geometry, design rules and worked examples), and imports the
 // JSON plan that comes back. A review loop sends renders + the current plan back for critique and refinement.
 import * as THREE from 'three';
-import { PATTERNS, FINISHES } from '../paint/engine.js';
+import { PATTERNS, FINISHES, BLEND_MODES } from '../paint/engine.js';
 import { TEMPLATES, PALETTES, SLOTS } from './templates.js';
 import { silhouette, viewFrame, VIEW_NAMES } from './shapes.js';
 import { panelFrame, panelText, frameText, panelNeighbours } from '../model/panels.js';
@@ -239,7 +239,15 @@ LAYER TYPES
      "fade": { "axis": "length" | "height" | "width", "start": 0-1, "end": 0-1 },   full strength at start, gone at end
         (length: 0 nose → 1 tail, height: 0 ground → 1 top, width: 0 left → 1 right)
      "parts": ["..."], "clip": true, "finish": "..." }
-   Best for carbon weave on aero parts and big transitions (halftone, pixels, speed lines). alphaA 0 makes colour A transparent.
+   Best for exposed carbon on aero parts and big transitions (halftone, pixels, speed lines). alphaA 0 makes colour A transparent.
+   Exposed carbon: "carbon" (2x2 twill, the classic look), "carbon-plain" (plain weave), "carbon-forged" (chopped / marbled),
+     "carbon-ud" (unidirectional); use "finish": "carbon" (clear-coated) or "satin" (matte carbon). Leave colours at their defaults
+     for real carbon, or tint colorB (the fibre sheen) for coloured carbon. "scale_cm" is one weave repeat (about 2-3).
+   Other textures: "topo" (contour lines), "camo", "waves" (flowing lines), plus the ones listed.
+   Multi-colour gradient ("pattern": "gradient"): "stops": [{ "at": 0-1, "color": colour }, ...] (2-8 stops) along "axis"
+     ("length" 0 nose → 1 tail, "height", "width"), e.g. a fade from accent through primary to dark along the car.
+     Radial: "shape": "radial", "center": { "length": 0-1, "height": 0-1, "width": 0-1 }, "radius": 0.05-1.5 (of the car
+     length); stops "at" then run from the centre (0) to the radius (1). A glow or sunburst behind a number, for example.
 4. text: numbers and names: { "type": "text", "text": "27", "slot": "accent", "outline": "dark" | null, "font": "Arial Black", "italic": true,
    "at": { "panel": "Nose cone / top", "x": mm, "y": mm }, "height_cm": 3-40,   (x, y = the centre, in the panel's car coordinates) "rotation": 0, "mirror": false }
    "mirror": true also puts it on the mirror-image part (e.g. Sidepod R for Sidepod L), still readable.
@@ -260,6 +268,14 @@ LAYER TYPES
    front/rear: u car's left (0) → right (1), v ground → top.
 7. template: a ready-made layout: { "type": "template", "id": one of ${TEMPLATES.map((t) => `"${t.id}"`).join(', ')} } (prefer your own design).
 "clip": true on any layer shows it only where the layer directly below has paint (e.g. a texture inside a stripe).
+EVERY layer also takes:
+  "blend": "normal" | "multiply" | "screen" | "overlay" | "soft-light" | "hard-light" | "add" | "darken" | "lighten" | "difference"
+     How the layer mixes with the colours below (colour only). Multiply = shadows and shading (a dark gradient multiplied over
+     the lower body adds depth), screen / add = highlights and glows, overlay / soft-light = texture over colour (e.g. a grey
+     carbon or camo pattern in overlay at 0.3-0.5 opacity tints the paint under it).
+Art, text, sponsor and number layers also take:
+  "keyline": { "color": colour, "mm": 1-20 }   an outline hugging the artwork's shape (sponsor logos on busy paint, numbers, names)
+  "shadow": { "color": colour, "opacity": 0-1, "x_mm": -40..40, "y_mm": -40..40, "blur_mm": 0-30 }   a drop shadow (x right, y down)
 
 ASYMMETRY
 Every tool can treat the sides independently: panels are per side already ("... / left" vs "... / right", "Sidepod L" vs
@@ -595,227 +611,261 @@ export async function applyPlan(app, plan, { mode = 'new' } = {}) {
       }
     };
 
+    const addPlanLayer = async (L, where) => {
+      if (L.type === 'paint' || L.type === 'shape' || L.type === 'line') {
+        const shapes = L.type === 'paint' ? L.shapes || [] : [L.type === 'line' ? { closed: false, stroke_cm: 1.5, ...L } : L];
+        const layer = tag(E.addLayer(E.newLayer({ name: L.name || (L.type === 'line' ? 'Line' : 'Shapes'), finish: finish(L.finish), opacity: num(L.layer_opacity ?? (L.type === 'paint' ? L.opacity : 1), 1, 0, 1) })));
+        paintShapes(layer, shapes, where);
+        if (L.clip) E.setLayerProps(layer, { clip: true });
+      } else if (L.type === 'template') {
+        const t = TEMPLATES.find((x) => x.id === L.id || x.label.toLowerCase() === String(L.id || L.name || '').toLowerCase());
+        if (!t) throw new Error(`unknown template "${L.id}"`);
+        const keepBase = { ...E.base };
+        const before = new Set(E.layers);
+        app.applyTemplate(t, { quiet: true });
+        for (const x of E.layers) if (!before.has(x)) tag(x);
+        E.setBase(keepBase, { undoable: mode === 'update' });
+      } else if (L.type === 'fill') {
+        const ids = partIndices(L.parts || L.part || [], where);
+        if ((L.parts || L.part) && !ids.length) return;
+        const layer = tag(E.addLayer(E.newLayer({ name: L.name || 'Part fill', finish: finish(L.finish), opacity: num(L.layer_opacity, 1, 0, 1) })));
+        for (const id of ids.length ? ids : [-1]) {
+          E.selectLayer(layer.id);
+          E.fillPart(id, { color: col(L.slot ?? L.color, 0), opacity: num(L.opacity, 1, 0, 1), erase: !!L.erase });
+        }
+        if (L.clip) E.setLayerProps(layer, { clip: true });
+      } else if (L.type === 'art' && L.sheet) {
+        const sh = app.sheetByName(L.sheet);
+        if (!sh) throw new Error(`no wrap sheet called "${L.sheet}"`);
+        const svg = normalizeSvg(L.svg, [sh.w, sh.h, 0, 0]);
+        const bytes = new TextEncoder().encode(svg);
+        const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', Math.min(4096, Math.max(1024, Math.ceil(Math.max(sh.w, sh.h) * (sh.texelsPerMM || 0.5) * 2.5))));
+        const name = L.name || sh.name;
+        const layer = tag(E.addSheetLayer({ name, sheet: sh, vb: [0, 0, sh.w, sh.h], image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, kind: 'art', mirror: !!L.mirror }));
+        const props = {};
+        if (L.finish) props.finish = finish(L.finish);
+        if (L.clip) props.clip = true;
+        if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
+        if (Object.keys(props).length) E.setLayerProps(layer, props);
+      } else if (L.type === 'stripe') {
+        const view = VIEW_NAMES.includes(L.view) ? L.view : 'top';
+        const pts = Array.isArray(L.points) ? L.points.filter((q) => Array.isArray(q) && q.length >= 2) : [];
+        if (pts.length < 2) throw new Error('a stripe needs at least 2 "points"');
+        const ctrl = [];
+        for (const [x, y] of pts) {
+          const hit = app.viewSurfaceHit(view, num(x, 0), num(y, 0));
+          if (hit) ctrl.push({ p: hit.point.toArray(), n: hit.normal.toArray() });
+        }
+        if (ctrl.length < 2) throw new Error('the stripe points miss the car');
+        if (ctrl.length < pts.length) warnings.push(`${where}: ${pts.length - ctrl.length} stripe point(s) missed the car and were skipped`);
+        const { pts: dense, nrms } = app.stripePath(ctrl);
+        const layer = tag(E.addStripeLayer({
+          pts: dense, nrms, ctrl, width: num(L.width_mm, 60, 3, 600), color: col(L.slot ?? L.color, 2),
+          outlineWidth: num(L.outline_mm, 0, 0, 80), outline: col(L.outline ?? 'dark', 3), feather: num(L.feather_mm, 0.6, 0, 60),
+          mirror: L.mirror !== false, round: !!L.round,
+        }, L.name || 'Stripe'));
+        const props = {};
+        if (L.finish) props.finish = finish(L.finish);
+        if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
+        if (Object.keys(props).length) E.setLayerProps(layer, props);
+      } else if (L.type === 'art' && L.panel) {
+        const P = app.panelByName(L.panel);
+        if (!P) throw new Error(`no design panel called "${L.panel}"`);
+        const fr = panelFrame(P, app.viewport.sceneSize || 3);
+        const svg = normalizeSvg(L.svg, [P.wMM, P.hMM, P.ox, P.oy]);
+        const bytes = new TextEncoder().encode(svg);
+        const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', Math.min(4096, Math.max(1024, Math.max(P.wMM, P.hMM) * 3)));
+        const name = L.name || P.id;
+        const layer = tag(E.addDecalLayer({ name, image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, center: fr.center, dir: fr.dir, up: fr.up, width: fr.width, kind: 'art' }));
+        E.updateDecal(layer, { mirror: false, readable: false, depth: fr.depth, aspect: fr.aspect, own: true, parts: [P.partIndex], panel: P.id });
+        const props = {};
+        if (L.finish) props.finish = finish(L.finish);
+        if (L.clip) props.clip = true;
+        if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
+        if (Object.keys(props).length) E.setLayerProps(layer, props);
+      } else if (L.type === 'art') {
+        const view = VIEW_NAMES.includes(L.view) ? L.view : 'side';
+        const A = app.artFrame(view === 'side' ? 'left' : view);
+        const AV = artViews(app.viewport.carBox)[view];
+        const svg = normalizeSvg(L.svg, [AV.W, AV.H]);
+        const bytes = new TextEncoder().encode(svg);
+        const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', 4096);
+        const name = L.name || 'Artwork';
+        const layer = tag(E.addDecalLayer({ name, image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, center: A.center, dir: A.dir, up: A.up, width: A.width, kind: 'art' }));
+        const mirror = L.mirror ?? (view === 'side' || (A.mirror && view !== 'left' && view !== 'right'));
+        E.updateDecal(layer, { mirror: !!mirror, readable: false, depth: A.depth, aspect: A.aspect, own: wrapOf(L), parts: partSet(L, where) });
+        const props = {};
+        if (L.finish) props.finish = finish(L.finish);
+        if (L.clip) props.clip = true;
+        if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
+        if (Object.keys(props).length) E.setLayerProps(layer, props);
+      } else if (L.type === 'pattern') {
+        const def = PATTERNS.find((p) => p.id === L.pattern || p.label.toLowerCase() === String(L.pattern).toLowerCase());
+        if (!def) throw new Error(`unknown pattern "${L.pattern}"`);
+        const o = {};
+        if (L.colorA !== undefined) o.colorA = col(L.colorA);
+        if (L.colorB !== undefined) o.colorB = col(L.colorB);
+        if (L.alphaA !== undefined) o.alphaA = num(L.alphaA, 1, 0, 1);
+        if (L.alphaB !== undefined) o.alphaB = num(L.alphaB, 1, 0, 1);
+        if (L.scale_cm !== undefined) o.scale = num(L.scale_cm, 10, 0.5, 60) / 100;
+        if (L.angle !== undefined) o.angle = num(L.angle, 0, -90, 90);
+        if (L.ratio !== undefined) o.ratio = num(L.ratio, 0.5, 0.02, 0.98);
+        if (L.projection !== undefined) o.projection = PROJ[L.projection] ?? 0;
+        if (def.id === 'gradient' && (Array.isArray(L.stops) || L.shape === 'radial')) {
+          // Multi-colour / radial gradient: stops "at" 0..1 along the axis (length: nose 0 → tail 1) or from the centre.
+          const radial = L.shape === 'radial';
+          const ax = AXIS[L.axis] ?? 0;
+          const stops = (Array.isArray(L.stops) && L.stops.length >= 2 ? L.stops : [{ at: 0, color: L.colorA ?? 'accent' }, { at: 1, color: L.colorB ?? 'primary' }])
+            .slice(0, 8)
+            .map((st, i, all) => {
+              const at = num(st.at ?? st.t, i / (all.length - 1), 0, 1);
+              return { t: !radial && ax === 0 ? 1 - at : at, color: col(st.color ?? st.slot, 0), alpha: num(st.alpha, 1, 0, 1) };
+            })
+            .sort((a, b) => a.t - b.t);
+          const c = L.center || {};
+          Object.assign(o, { stops, start: 0, end: 1, axis: ax, shape: radial ? 'radial' : 'linear' });
+          if (radial) Object.assign(o, { cx: 1 - num(c.length, 0.5, 0, 1), cy: num(c.height, 0.5, 0, 1), cz: num(c.width, 0.5, 0, 1), radius: num(L.radius, 0.3, 0.02, 1.5) });
+        }
+        const fade = L.fade;
+        if (fade && typeof fade === 'object') {
+          // Plan semantics: full strength at "start", gone at "end"; length runs nose (0) → tail (1).
+          // The shader's gradient is 0 at gradStart and 1 at gradEnd, and its length axis runs tail → nose.
+          o.axis = AXIS[fade.axis] ?? 0;
+          const conv = (x) => (o.axis === 0 ? 1 - x : x);
+          const full = num(fade.start ?? fade.from, 0, 0, 1);
+          const gone = num(fade.end ?? fade.to, 1, 0, 1);
+          o.start = conv(gone);
+          o.end = conv(full);
+          if (!['gradient', 'halftone', 'pixels'].includes(def.id)) o.fade = true;
+        }
+        if (def.id === 'gradient' && !o.stops) {
+          // Shader shows colour B where the gradient is full (at the plan's "start"): swap so A is at start.
+          [o.colorA, o.colorB] = [o.colorB, o.colorA];
+          [o.alphaA, o.alphaB] = [o.alphaB, o.alphaA];
+          for (const k of ['colorA', 'colorB', 'alphaA', 'alphaB']) if (o[k] === undefined) delete o[k];
+        }
+        const ids = L.part || L.parts ? partIndices(L.parts || L.part, where) : [-1];
+        if (!ids.length) return;
+        const nm = L.name || def.label;
+        let clip = !!L.clip;
+        if (ids.length > 1) {
+          // Several parts: an invisible mask layer covering them, with the pattern clipped to it.
+          const mask = tag(E.addLayer(E.newLayer({ name: `${nm} (part mask)` })));
+          for (const id of ids) {
+            E.selectLayer(mask.id);
+            E.fillPart(id, { color: '#ffffff', opacity: 1 });
+          }
+          E.setLayerProps(mask, { opacity: 0 });
+          clip = true;
+        }
+        const layer = tag(E.addPatternLayer(def.id, { ...o, partId: ids.length === 1 ? ids[0] : -1 }));
+        const props = { name: nm };
+        if (L.finish) props.finish = finish(L.finish);
+        if (clip) props.clip = true;
+        if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
+        E.setLayerProps(layer, props);
+      } else if (L.type === 'text' || L.type === 'sponsor' || L.type === 'number') {
+        const at = L.at || {};
+        let place;
+        let mirror;
+        let lock;
+        if (at.sheet) {
+          const sh = app.sheetByName(at.sheet);
+          if (!sh) throw new Error(`no wrap sheet called "${at.sheet}"`);
+          place = app.sheetPlace(sh, num(at.x, sh.w / 2), num(at.y, sh.h / 2));
+          if (!place) throw new Error(`position x ${at.x}, y ${at.y} is not on sheet "${sh.name}"`);
+          mirror = !!L.mirror;
+          lock = { own: 0.25, parts: mirror ? [...new Set([sh.partIndex, mirrorPart(sh.partIndex)])] : [sh.partIndex] };
+        } else if (at.panel) {
+          const P = app.panelByName(at.panel);
+          if (!P) throw new Error(`no design panel called "${at.panel}"`);
+          place = app.panelPlace(P, num(at.x, P.ox + P.wMM / 2), num(at.y, P.oy + P.hMM / 2));
+          if (!place) throw new Error(`position x ${at.x}, y ${at.y} is not on panel "${P.id}"`);
+          mirror = !!L.mirror;
+          lock = { own: true, parts: mirror ? [...new Set([P.partIndex, mirrorPart(P.partIndex)])] : [P.partIndex] };
+        } else {
+          const view = VIEW_NAMES.includes(at.view) ? at.view : 'side';
+          let [u, v] = [num(at.u, 0.5, 0, 1), num(at.v, 0.5, 0, 1)];
+          if (at.x !== undefined || at.y !== undefined) {
+            const AV = artViews(app.viewport.carBox)[view];
+            [u, v] = viewUV(AV, num(at.x, AV.W / 2), num(at.y, AV.H / 2)).map((t) => Math.min(1, Math.max(0, t)));
+          }
+          place = app.surfaceAt(view, u, v);
+          if (!place) throw new Error('position is not on the car');
+          mirror = L.mirror ?? !(view === 'left' || view === 'right' || view === 'top' || view === 'front' || view === 'rear');
+          const pi = place.partIndex ?? -1;
+          lock = { minFacing: 0.3, parts: pi < 0 ? null : mirror ? [...new Set([pi, mirrorPart(pi)])] : [pi] };
+        }
+        delete place.partIndex;
+        if (L.type === 'number') {
+          // A rule-compliant car number plate (FSAE VE.1.1): the app enforces the sizes and colours.
+          const t = app.numberPlate({
+            ...(L.style === 'black-on-white' || L.style === 'white-on-black' ? { style: L.style } : {}),
+            ...(['rounded', 'rect', 'square', 'oval', 'round'].includes(L.shape) ? { shape: L.shape } : {}),
+            ...(L.digit_height_mm !== undefined ? { digitHeight: num(L.digit_height_mm, 180, 150, 400) } : {}),
+          });
+          if (L.text !== undefined && /^\d{1,3}$/.test(String(L.text).trim()) && !app.rules.number) t.text = String(L.text).trim();
+          const layer = tag(await app.addPlate(place, L.name || 'Car number'));
+          if (t.text !== layer.text.text || t.plate.style !== layer.text.plate.style || t.plate.shape !== layer.text.plate.shape || t.plate.digitHeight !== layer.text.plate.digitHeight) {
+            const { image, imageTex } = await app.textImage(t);
+            E.setDecalImage(layer, image, imageTex, { text: t });
+            E.updateDecal(layer, { width: app.plateWidth(t) });
+          }
+          E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
+        } else if (L.type === 'text') {
+          const t = {
+            text: String(L.text ?? '1'), font: L.font || 'Arial Black', color: col(L.slot ?? L.color, 2),
+            outline: L.outline === null ? '#000000' : col(L.outline ?? 'dark', 3),
+            outlineWidth: L.outline === null ? 0 : num(L.outline_width, 6, 0, 30), italic: L.italic !== false, bold: L.bold !== false,
+          };
+          const { image, imageTex } = await app.textImage(t);
+          const height = num(L.height_cm, 15, 2, 80) / 100;
+          const width = height / (imageTex.image.height / imageTex.image.width);
+          const layer = tag(E.addDecalLayer({ name: L.name || `Text "${t.text.slice(0, 16)}"`, image, imageTex, ...place, width, kind: 'text', text: t }));
+          E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
+        } else {
+          let sp = null;
+          if (L.svg || L.image) {
+            const { mime, bytes } = imagePayload(L);
+            sp = await app.addSponsorBytes(String(L.name || 'Logo'), mime, bytes);
+            logos.push(sp.name);
+          } else sp = await app.sponsorByName(L.name);
+          if (!sp) {
+            warnings.push(`${where}: no sponsor logo called "${L.name}" in the library, skipped`);
+            return;
+          }
+          const imageTex = await app.textureFromBytes(sp.bytes, sp.mime);
+          const layer = tag(E.addDecalLayer({
+            name: sp.name, image: { name: sp.name, mime: sp.mime, bytes: sp.bytes }, imageTex, ...place,
+            width: num(L.width_cm, 30, 3, 150) / 100, kind: 'image',
+            recolor: { on: L.recolor !== false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 },
+          }));
+          E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
+          if (L.recolor !== false) E.autoRecolor(layer);
+        }
+      } else {
+        warnings.push(`${where}: unknown layer type "${L.type}", skipped`);
+      }
+    };
     for (const [li, L] of (cp.layers || []).entries()) {
       const where = `${label}, layer ${li + 1}${L.name ? ` (${L.name})` : ''}`;
+      const before = new Set(E.layers);
       try {
-        if (L.type === 'paint' || L.type === 'shape' || L.type === 'line') {
-          const shapes = L.type === 'paint' ? L.shapes || [] : [L.type === 'line' ? { closed: false, stroke_cm: 1.5, ...L } : L];
-          const layer = tag(E.addLayer(E.newLayer({ name: L.name || (L.type === 'line' ? 'Line' : 'Shapes'), finish: finish(L.finish), opacity: num(L.layer_opacity ?? (L.type === 'paint' ? L.opacity : 1), 1, 0, 1) })));
-          paintShapes(layer, shapes, where);
-          if (L.clip) E.setLayerProps(layer, { clip: true });
-        } else if (L.type === 'template') {
-          const t = TEMPLATES.find((x) => x.id === L.id || x.label.toLowerCase() === String(L.id || L.name || '').toLowerCase());
-          if (!t) throw new Error(`unknown template "${L.id}"`);
-          const keepBase = { ...E.base };
-          const before = new Set(E.layers);
-          app.applyTemplate(t, { quiet: true });
-          for (const x of E.layers) if (!before.has(x)) tag(x);
-          E.setBase(keepBase, { undoable: mode === 'update' });
-        } else if (L.type === 'fill') {
-          const ids = partIndices(L.parts || L.part || [], where);
-          if ((L.parts || L.part) && !ids.length) continue;
-          const layer = tag(E.addLayer(E.newLayer({ name: L.name || 'Part fill', finish: finish(L.finish), opacity: num(L.layer_opacity, 1, 0, 1) })));
-          for (const id of ids.length ? ids : [-1]) {
-            E.selectLayer(layer.id);
-            E.fillPart(id, { color: col(L.slot ?? L.color, 0), opacity: num(L.opacity, 1, 0, 1), erase: !!L.erase });
+        await addPlanLayer(L, where);
+        // Options every layer type takes: blend mode; keyline and drop shadow on artwork, text and logos.
+        const made = E.layers.filter((x) => !before.has(x) && !/\(part mask\)$/.test(x.name));
+        const blend = L.blend && BLEND_MODES.find((m) => m.id === String(L.blend).toLowerCase().replace(/[\s_]+/g, '-'));
+        if (L.blend && !blend) warnings.push(`${where}: unknown blend "${L.blend}"`);
+        const kl = L.keyline && typeof L.keyline === 'object' ? L.keyline : null;
+        const ds = L.shadow && typeof L.shadow === 'object' ? L.shadow : null;
+        for (const x of made) {
+          if (blend && blend.id !== 'normal') E.setLayerProps(x, { blend: blend.id });
+          if ((kl || ds) && x.type === 'decal') {
+            const fx = {};
+            if (kl) fx.outline = { on: true, color: col(kl.slot ?? kl.color ?? 'dark', 3), width: num(kl.mm ?? kl.width_mm, 4, 0.5, 40) };
+            if (ds) fx.shadow = { on: true, color: col(ds.slot ?? ds.color ?? '#000000', 3), opacity: num(ds.opacity, 0.6, 0, 1), x: num(ds.x_mm, 4, -40, 40), y: num(ds.y_mm, 4, -40, 40), blur: num(ds.blur_mm, 4, 0, 30) };
+            E.updateDecal(x, { fx });
           }
-          if (L.clip) E.setLayerProps(layer, { clip: true });
-        } else if (L.type === 'art' && L.sheet) {
-          const sh = app.sheetByName(L.sheet);
-          if (!sh) throw new Error(`no wrap sheet called "${L.sheet}"`);
-          const svg = normalizeSvg(L.svg, [sh.w, sh.h, 0, 0]);
-          const bytes = new TextEncoder().encode(svg);
-          const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', Math.min(4096, Math.max(1024, Math.ceil(Math.max(sh.w, sh.h) * (sh.texelsPerMM || 0.5) * 2.5))));
-          const name = L.name || sh.name;
-          const layer = tag(E.addSheetLayer({ name, sheet: sh, vb: [0, 0, sh.w, sh.h], image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, kind: 'art', mirror: !!L.mirror }));
-          const props = {};
-          if (L.finish) props.finish = finish(L.finish);
-          if (L.clip) props.clip = true;
-          if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
-          if (Object.keys(props).length) E.setLayerProps(layer, props);
-        } else if (L.type === 'stripe') {
-          const view = VIEW_NAMES.includes(L.view) ? L.view : 'top';
-          const pts = Array.isArray(L.points) ? L.points.filter((q) => Array.isArray(q) && q.length >= 2) : [];
-          if (pts.length < 2) throw new Error('a stripe needs at least 2 "points"');
-          const ctrl = [];
-          for (const [x, y] of pts) {
-            const hit = app.viewSurfaceHit(view, num(x, 0), num(y, 0));
-            if (hit) ctrl.push({ p: hit.point.toArray(), n: hit.normal.toArray() });
-          }
-          if (ctrl.length < 2) throw new Error('the stripe points miss the car');
-          if (ctrl.length < pts.length) warnings.push(`${where}: ${pts.length - ctrl.length} stripe point(s) missed the car and were skipped`);
-          const { pts: dense, nrms } = app.stripePath(ctrl);
-          const layer = tag(E.addStripeLayer({
-            pts: dense, nrms, ctrl, width: num(L.width_mm, 60, 3, 600), color: col(L.slot ?? L.color, 2),
-            outlineWidth: num(L.outline_mm, 0, 0, 80), outline: col(L.outline ?? 'dark', 3), feather: num(L.feather_mm, 0.6, 0, 60),
-            mirror: L.mirror !== false, round: !!L.round,
-          }, L.name || 'Stripe'));
-          const props = {};
-          if (L.finish) props.finish = finish(L.finish);
-          if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
-          if (Object.keys(props).length) E.setLayerProps(layer, props);
-        } else if (L.type === 'art' && L.panel) {
-          const P = app.panelByName(L.panel);
-          if (!P) throw new Error(`no design panel called "${L.panel}"`);
-          const fr = panelFrame(P, app.viewport.sceneSize || 3);
-          const svg = normalizeSvg(L.svg, [P.wMM, P.hMM, P.ox, P.oy]);
-          const bytes = new TextEncoder().encode(svg);
-          const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', Math.min(4096, Math.max(1024, Math.max(P.wMM, P.hMM) * 3)));
-          const name = L.name || P.id;
-          const layer = tag(E.addDecalLayer({ name, image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, center: fr.center, dir: fr.dir, up: fr.up, width: fr.width, kind: 'art' }));
-          E.updateDecal(layer, { mirror: false, readable: false, depth: fr.depth, aspect: fr.aspect, own: true, parts: [P.partIndex], panel: P.id });
-          const props = {};
-          if (L.finish) props.finish = finish(L.finish);
-          if (L.clip) props.clip = true;
-          if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
-          if (Object.keys(props).length) E.setLayerProps(layer, props);
-        } else if (L.type === 'art') {
-          const view = VIEW_NAMES.includes(L.view) ? L.view : 'side';
-          const A = app.artFrame(view === 'side' ? 'left' : view);
-          const AV = artViews(app.viewport.carBox)[view];
-          const svg = normalizeSvg(L.svg, [AV.W, AV.H]);
-          const bytes = new TextEncoder().encode(svg);
-          const imageTex = await app.textureFromBytes(bytes, 'image/svg+xml', 4096);
-          const name = L.name || 'Artwork';
-          const layer = tag(E.addDecalLayer({ name, image: { name: `${name.replace(/[^\w-]+/g, '_')}.svg`, mime: 'image/svg+xml', bytes }, imageTex, center: A.center, dir: A.dir, up: A.up, width: A.width, kind: 'art' }));
-          const mirror = L.mirror ?? (view === 'side' || (A.mirror && view !== 'left' && view !== 'right'));
-          E.updateDecal(layer, { mirror: !!mirror, readable: false, depth: A.depth, aspect: A.aspect, own: wrapOf(L), parts: partSet(L, where) });
-          const props = {};
-          if (L.finish) props.finish = finish(L.finish);
-          if (L.clip) props.clip = true;
-          if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
-          if (Object.keys(props).length) E.setLayerProps(layer, props);
-        } else if (L.type === 'pattern') {
-          const def = PATTERNS.find((p) => p.id === L.pattern || p.label.toLowerCase() === String(L.pattern).toLowerCase());
-          if (!def) throw new Error(`unknown pattern "${L.pattern}"`);
-          const o = {};
-          if (L.colorA !== undefined) o.colorA = col(L.colorA);
-          if (L.colorB !== undefined) o.colorB = col(L.colorB);
-          if (L.alphaA !== undefined) o.alphaA = num(L.alphaA, 1, 0, 1);
-          if (L.alphaB !== undefined) o.alphaB = num(L.alphaB, 1, 0, 1);
-          if (L.scale_cm !== undefined) o.scale = num(L.scale_cm, 10, 0.5, 60) / 100;
-          if (L.angle !== undefined) o.angle = num(L.angle, 0, -90, 90);
-          if (L.ratio !== undefined) o.ratio = num(L.ratio, 0.5, 0.02, 0.98);
-          if (L.projection !== undefined) o.projection = PROJ[L.projection] ?? 0;
-          const fade = L.fade;
-          if (fade && typeof fade === 'object') {
-            // Plan semantics: full strength at "start", gone at "end"; length runs nose (0) → tail (1).
-            // The shader's gradient is 0 at gradStart and 1 at gradEnd, and its length axis runs tail → nose.
-            o.axis = AXIS[fade.axis] ?? 0;
-            const conv = (x) => (o.axis === 0 ? 1 - x : x);
-            const full = num(fade.start ?? fade.from, 0, 0, 1);
-            const gone = num(fade.end ?? fade.to, 1, 0, 1);
-            o.start = conv(gone);
-            o.end = conv(full);
-            if (!['gradient', 'halftone', 'pixels'].includes(def.id)) o.fade = true;
-          }
-          if (def.id === 'gradient') {
-            // Shader shows colour B where the gradient is full (at the plan's "start"): swap so A is at start.
-            [o.colorA, o.colorB] = [o.colorB, o.colorA];
-            [o.alphaA, o.alphaB] = [o.alphaB, o.alphaA];
-            for (const k of ['colorA', 'colorB', 'alphaA', 'alphaB']) if (o[k] === undefined) delete o[k];
-          }
-          const ids = L.part || L.parts ? partIndices(L.parts || L.part, where) : [-1];
-          if (!ids.length) continue;
-          const nm = L.name || def.label;
-          let clip = !!L.clip;
-          if (ids.length > 1) {
-            // Several parts: an invisible mask layer covering them, with the pattern clipped to it.
-            const mask = tag(E.addLayer(E.newLayer({ name: `${nm} (part mask)` })));
-            for (const id of ids) {
-              E.selectLayer(mask.id);
-              E.fillPart(id, { color: '#ffffff', opacity: 1 });
-            }
-            E.setLayerProps(mask, { opacity: 0 });
-            clip = true;
-          }
-          const layer = tag(E.addPatternLayer(def.id, { ...o, partId: ids.length === 1 ? ids[0] : -1 }));
-          const props = { name: nm };
-          if (L.finish) props.finish = finish(L.finish);
-          if (clip) props.clip = true;
-          if (L.opacity !== undefined) props.opacity = num(L.opacity, 1, 0, 1);
-          E.setLayerProps(layer, props);
-        } else if (L.type === 'text' || L.type === 'sponsor' || L.type === 'number') {
-          const at = L.at || {};
-          let place;
-          let mirror;
-          let lock;
-          if (at.sheet) {
-            const sh = app.sheetByName(at.sheet);
-            if (!sh) throw new Error(`no wrap sheet called "${at.sheet}"`);
-            place = app.sheetPlace(sh, num(at.x, sh.w / 2), num(at.y, sh.h / 2));
-            if (!place) throw new Error(`position x ${at.x}, y ${at.y} is not on sheet "${sh.name}"`);
-            mirror = !!L.mirror;
-            lock = { own: 0.25, parts: mirror ? [...new Set([sh.partIndex, mirrorPart(sh.partIndex)])] : [sh.partIndex] };
-          } else if (at.panel) {
-            const P = app.panelByName(at.panel);
-            if (!P) throw new Error(`no design panel called "${at.panel}"`);
-            place = app.panelPlace(P, num(at.x, P.ox + P.wMM / 2), num(at.y, P.oy + P.hMM / 2));
-            if (!place) throw new Error(`position x ${at.x}, y ${at.y} is not on panel "${P.id}"`);
-            mirror = !!L.mirror;
-            lock = { own: true, parts: mirror ? [...new Set([P.partIndex, mirrorPart(P.partIndex)])] : [P.partIndex] };
-          } else {
-            const view = VIEW_NAMES.includes(at.view) ? at.view : 'side';
-            let [u, v] = [num(at.u, 0.5, 0, 1), num(at.v, 0.5, 0, 1)];
-            if (at.x !== undefined || at.y !== undefined) {
-              const AV = artViews(app.viewport.carBox)[view];
-              [u, v] = viewUV(AV, num(at.x, AV.W / 2), num(at.y, AV.H / 2)).map((t) => Math.min(1, Math.max(0, t)));
-            }
-            place = app.surfaceAt(view, u, v);
-            if (!place) throw new Error('position is not on the car');
-            mirror = L.mirror ?? !(view === 'left' || view === 'right' || view === 'top' || view === 'front' || view === 'rear');
-            const pi = place.partIndex ?? -1;
-            lock = { minFacing: 0.3, parts: pi < 0 ? null : mirror ? [...new Set([pi, mirrorPart(pi)])] : [pi] };
-          }
-          delete place.partIndex;
-          if (L.type === 'number') {
-            // A rule-compliant car number plate (FSAE VE.1.1): the app enforces the sizes and colours.
-            const t = app.numberPlate({
-              ...(L.style === 'black-on-white' || L.style === 'white-on-black' ? { style: L.style } : {}),
-              ...(['rounded', 'rect', 'square', 'oval', 'round'].includes(L.shape) ? { shape: L.shape } : {}),
-              ...(L.digit_height_mm !== undefined ? { digitHeight: num(L.digit_height_mm, 180, 150, 400) } : {}),
-            });
-            if (L.text !== undefined && /^\d{1,3}$/.test(String(L.text).trim()) && !app.rules.number) t.text = String(L.text).trim();
-            const layer = tag(await app.addPlate(place, L.name || 'Car number'));
-            if (t.text !== layer.text.text || t.plate.style !== layer.text.plate.style || t.plate.shape !== layer.text.plate.shape || t.plate.digitHeight !== layer.text.plate.digitHeight) {
-              const { image, imageTex } = await app.textImage(t);
-              E.setDecalImage(layer, image, imageTex, { text: t });
-              E.updateDecal(layer, { width: app.plateWidth(t) });
-            }
-            E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
-          } else if (L.type === 'text') {
-            const t = {
-              text: String(L.text ?? '1'), font: L.font || 'Arial Black', color: col(L.slot ?? L.color, 2),
-              outline: L.outline === null ? '#000000' : col(L.outline ?? 'dark', 3),
-              outlineWidth: L.outline === null ? 0 : num(L.outline_width, 6, 0, 30), italic: L.italic !== false, bold: L.bold !== false,
-            };
-            const { image, imageTex } = await app.textImage(t);
-            const height = num(L.height_cm, 15, 2, 80) / 100;
-            const width = height / (imageTex.image.height / imageTex.image.width);
-            const layer = tag(E.addDecalLayer({ name: L.name || `Text "${t.text.slice(0, 16)}"`, image, imageTex, ...place, width, kind: 'text', text: t }));
-            E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
-          } else {
-            let sp = null;
-            if (L.svg || L.image) {
-              const { mime, bytes } = imagePayload(L);
-              sp = await app.addSponsorBytes(String(L.name || 'Logo'), mime, bytes);
-              logos.push(sp.name);
-            } else sp = await app.sponsorByName(L.name);
-            if (!sp) {
-              warnings.push(`${where}: no sponsor logo called "${L.name}" in the library, skipped`);
-              continue;
-            }
-            const imageTex = await app.textureFromBytes(sp.bytes, sp.mime);
-            const layer = tag(E.addDecalLayer({
-              name: sp.name, image: { name: sp.name, mime: sp.mime, bytes: sp.bytes }, imageTex, ...place,
-              width: num(L.width_cm, 30, 3, 150) / 100, kind: 'image',
-              recolor: { on: L.recolor !== false, mode: 'auto', slotA: 0, slotB: 1, autoSlot: 1 },
-            }));
-            E.updateDecal(layer, { mirror, readable: true, rotation: num(L.rotation, 0, -180, 180), ...lock });
-            if (L.recolor !== false) E.autoRecolor(layer);
-          }
-        } else {
-          warnings.push(`${where}: unknown layer type "${L.type}", skipped`);
         }
       } catch (err) {
         warnings.push(`${where}: ${err.message}`);

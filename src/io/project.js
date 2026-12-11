@@ -39,7 +39,7 @@ export async function saveProject({ parts, engine, swatches, palettes, sourceNam
     const cm = { id: c.id, name: c.name, base: c.base, activeId: c.activeId, votes: c.votes || 0, scheme: c.scheme, plan: c.plan || null, layers: [] };
     for (const L of c.layers) {
       const entry = {
-        id: L.id, name: L.name, type: L.type, kind: L.kind || null, visible: L.visible, opacity: L.opacity, finish: L.finish,
+        id: L.id, name: L.name, type: L.type, kind: L.kind || null, visible: L.visible, opacity: L.opacity, finish: L.finish, blend: L.blend || 'normal',
         locked: !!L.locked, clip: !!L.clip, text: L.text || null, pattern: L.pattern || null, stripe: L.stripe || null, fromPlan: !!L.fromPlan,
       };
       if (L.type === 'decal') {

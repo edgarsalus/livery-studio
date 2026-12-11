@@ -254,7 +254,7 @@
                 <p class="muted small">Every body panel unrolled flat at 1:1 scale with bleed, a magenta cut line, seam labels and a 100 mm scale bar: one PDF for the print shop plus SVG and PNG files.</p>
                 <div class="props">
                   <label>Panels</label><select id="wtWhich"><option value="art">Panels with artwork or paint</option><option value="all">All panels</option><option value="current">Panel open in Wrap sheets</option></select>
-                  <label>Resolution</label><select id="wtPpm"><option value="2">2 px/mm (50 dpi, draft)</option><option value="4" selected>4 px/mm (100 dpi)</option><option value="6">6 px/mm (150 dpi)</option></select>
+                  <label>Resolution</label><select id="wtPpm"><option value="2">2 px/mm (50 dpi, draft)</option><option value="4">4 px/mm (100 dpi)</option><option value="6" selected>6 px/mm (150 dpi)</option><option value="8">8 px/mm (200 dpi)</option><option value="12">12 px/mm (300 dpi, slow)</option></select>
                   <label>Bleed</label><select id="wtBleed"><option value="3">3 mm</option><option value="5" selected>5 mm</option><option value="10">10 mm</option></select>
                 </div>
                 <div class="btn-row"><button data-cmd="wrapTemplates" class="accent">Export wrap templates…</button></div>
@@ -271,6 +271,14 @@
                 </div>
                 <div class="btn-row desktop-only"><button data-cmd="locateBlender">Locate Blender…</button><span id="blenderPath" class="muted small"></span></div>
                 <div class="btn-row"><button data-cmd="exportGlb">Export GLB only…</button><button data-cmd="exportTextures">Texture maps…</button></div>
+                <div class="props">
+                  <label title="Logos, text, patterns, stripes and wrap-sheet art are redrawn at this size for Blender, GLB and texture-map exports. Free-hand paint is smoothly scaled up.">Export texture</label>
+                  <select id="exportRes">
+                    <option value="0">Same as editor</option>
+                    <option value="4096">4096 px</option>
+                    <option value="8192" selected>8192 px (sharpest)</option>
+                  </select>
+                </div>
               </div>
               <div class="sub desktop-only"><div class="sub-head">Live link to Blender</div>
                 <p class="muted small">Keeps a Blender scene in step with this app: every paint change shows up on the car in Blender within a few seconds. Selecting a part or moving the view in Blender is sent back here.</p>
@@ -298,6 +306,8 @@
                   </select>
                   <label>Background</label>
                   <label class="inline"><input type="checkbox" id="renderTransparent" /> Transparent</label>
+                  <label>Textures</label>
+                  <label class="inline" title="Redraws logos, text, patterns and wrap art as an 8192 px texture for these renders (sharper close-ups; takes a few seconds)"><input type="checkbox" id="renderHiRes" checked /> High-res textures</label>
                 </div>
                 <div class="btn-row"><button data-cmd="renderPreviews" class="accent">Render images…</button></div>
               </div>
