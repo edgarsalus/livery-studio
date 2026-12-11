@@ -1,6 +1,6 @@
 {
   "name": "livery-studio",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Desktop livery designer for FSAE cars: import CAD, paint in 2D/3D, export to Blender",
   "main": "electron/main.cjs",
   "scripts": {

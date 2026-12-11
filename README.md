@@ -3,6 +3,18 @@
 A desktop app for designing race car liveries (built for an FSAE team). Import the car's CAD, paint it
 in 3D or on flat 2D views, add logos and numbers as decals, then render previews or export to Blender.
 
+## New in 1.5.1 (faster plan import and painting)
+
+Same preview, less waiting (checked pixel-for-pixel against 1.5.0 on a 68-layer plan):
+
+- **AI plan import up to 8× faster**: the livery is composited once at the end instead of after every layer,
+  each decal is drawn once (when first needed) instead of twice, and auto-coloured sponsors sample just the
+  few texels they need instead of re-blending the whole stack.
+- **Brush undo stores only what the stroke touched**: small undo steps instead of a whole-layer copy (16 MB at
+  2048 px, 64 MB at 4096 px), so undo and redo are quicker and use far less graphics memory.
+- **Painting under clipped layers**: a stroke on a layer that has clipped layers above it re-blends only the
+  area it touched.
+
 ## New in 1.5.0 (imported CAD works like the demo car)
 
 Importing the team's own CAD (STEP from Inventor, or STL/OBJ/IGES/GLB) now gives the same parts and the

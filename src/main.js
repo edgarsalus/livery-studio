@@ -300,7 +300,7 @@ class App {
         { label: 'Shift+A adds layers, patterns and templates', cmd: null },
         { label: 'Numpad 1/3/7 jump to 2D front/side/top views', cmd: null },
         { sep: true },
-        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.5.0${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
+        { label: 'About Livery Studio', cmd: () => files.pageConfirm(`Livery Studio 1.5.1${files.isTeam ? ' (team web version)' : ''}\nDesign liveries in 2D and 3D, render in Blender.`, ['OK']) },
       ],
     };
     return menus[name] || [];
@@ -2067,7 +2067,11 @@ class App {
     }
     const n = mode === 'update' ? 1 : plan.concepts.length;
     const before = this.engine.concepts.length;
-    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => applyPlan(this, plan, { mode }));
+    const res = await this.withBusy(mode === 'update' ? `Updating ${this.engine.concept.name} from the plan…` : `Building ${n} concept${n > 1 ? 's' : ''} from the plan…`, () => {
+      // Composite once at the end, not after every layer the plan adds.
+      this.engine.hold++;
+      return applyPlan(this, plan, { mode }).finally(() => this.engine.hold--);
+    });
     if (!res) return;
     try {
       this.engine.stashConcept();
